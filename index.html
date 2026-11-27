@@ -2846,7 +2846,19 @@
             <button class="btn-add-layer" id="btn-prop-fluid" style="border-color: rgba(2, 132, 199, 0.4); color: #7dd3fc; padding: 6px;" title="Spawn Water Pool (Buoyancy & Drag)">
               <span>🌊</span><span>Water Pool</span>
             </button>
+            <button class="btn-add-layer" id="btn-prop-glass" style="border-color: rgba(125, 211, 252, 0.45); color: #bae6fd; padding: 6px;" title="Spawn Shattering Glass Wall (Breaks on Impact)">
+              <span>🪟</span><span>Glass Wall</span>
+            </button>
+            <button class="btn-add-layer" id="btn-prop-wood" style="border-color: rgba(180, 83, 9, 0.5); color: #fcd34d; padding: 6px;" title="Spawn Breakable Wood Crate (Splinters on Impact)">
+              <span>🪵</span><span>Breakable Wood</span>
+            </button>
           </div>
+          <button class="btn-add-layer" id="btn-add-sever" style="border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; justify-content: center; padding: 6px; margin-top: 6px;" title="Add Endorphin SEVER Event (Detach Joint at Frame / Impact)">
+            <span>✂️</span><span>Add Joint Sever Event</span>
+          </button>
+          <button class="btn-add-layer" id="btn-add-sim-mode" style="border-color: rgba(168, 85, 247, 0.45); color: #d8b4fe; justify-content: center; padding: 6px; margin-top: 4px;" title="Add Endorphin SIMULATION Mode Event (Full / Collision / Ghost)">
+            <span>⚡</span><span>Add Sim Mode Event</span>
+          </button>
           <button class="btn-add-layer" id="btn-clear-props" style="border-color: #334155; color: #94a3b8; justify-content: center; padding: 6px; margin-top: 8px;">
             <span>🧹</span>
             <span>Clear All Physical Props</span>
@@ -2912,6 +2924,205 @@
 
     <!-- 3D Simulation Viewport -->
     <div id="viewport-container">
+      <!-- Top-Center Endorphin DMS Telemetry & Video-to-Physics Pills -->
+      <div style="position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 20; display: inline-flex; gap: 8px; align-items: center;">
+        <button id="btn-toggle-dms-telemetry" title="Toggle Endorphin DMS Telemetry Overlay (COM, True Dynamic ZMP, Support Polygon, Capture Point, Live Contacts)" style="background: rgba(15, 23, 42, 0.85); color: #94a3b8; border: 1px solid #334155; border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; backdrop-filter: blur(6px);">
+          <span>📡</span><span id="dms-telemetry-label">DMS Telemetry: OFF</span>
+        </button>
+        <button id="btn-open-v2p-modal" title="Extract 3D Motion from MP4/WebM Video or Webcam directly into an Active Animation Track" style="display: none; background: rgba(14, 165, 233, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 600; cursor: pointer; align-items: center; gap: 6px; backdrop-filter: blur(6px);">
+          <span>🎥</span><span>Video-to-Physics</span>
+        </button>
+        <button id="btn-toggle-euphoria-panel" title="Open Real-Time Active Reflex Engine (Live Sandbox, Click-to-Hit, Profiles & Take Baker)" style="background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; backdrop-filter: blur(6px);">
+          <span>🧠</span><span id="euphoria-pill-label">Reflex Engine: OFF</span>
+        </button>
+        <button id="btn-record-webm" title="Record 3D Viewport Directly to WebM Video File (Endorphin Video Export)" style="background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); border-radius: 999px; padding: 4px 12px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; backdrop-filter: blur(6px);">
+          <span>🎬</span><span id="record-webm-label">Record Video</span>
+        </button>
+      </div>
+
+      <!-- Real-Time Active Reflex Engine Panel & Telemetry HUD -->
+      <div id="euphoria-panel" style="display: none; position: absolute; top: 48px; right: 14px; width: 278px; z-index: 22; background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(51, 65, 85, 0.9); border-radius: 10px; padding: 11px; color: #e2e8f0; backdrop-filter: blur(10px); box-shadow: 0 16px 40px rgba(0,0,0,0.55); font-size: 11px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+          <div style="font-weight: 700; color: #6ee7b7; font-size: 12px;">🧠 Active Reflex Engine</div>
+          <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-weight: 600;">
+            <input type="checkbox" id="euphoria-enable-toggle"> <span>Active</span>
+          </label>
+        </div>
+
+        <!-- Live Reflex State HUD -->
+        <div style="background: rgba(2, 6, 23, 0.78); border: 1px solid #1e293b; border-radius: 7px; padding: 8px; margin-bottom: 8px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+            <span id="euphoria-state-badge" style="font-weight: 700; color: #10b981;">🧍 Balanced Stand</span>
+            <span id="euphoria-hit-bone" style="font-size: 10px; color: #94a3b8;">Hit: —</span>
+          </div>
+          <div id="euphoria-reason" style="font-size: 10px; color: #94a3b8; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">Equilibrium nominal</div>
+          <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
+            <span style="width: 48px; font-size: 10px; color: #fca5a5;">Trauma</span>
+            <div style="flex: 1; height: 5px; background: #1e293b; border-radius: 999px; overflow: hidden;">
+              <div id="euphoria-trauma-bar" style="width: 0%; height: 100%; background: #ef4444; transition: width 0.08s;"></div>
+            </div>
+            <span id="euphoria-trauma-val" style="width: 28px; text-align: right; font-size: 10px; color: #fca5a5;">0%</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <span style="width: 48px; font-size: 10px; color: #7dd3fc;">Stamina</span>
+            <div style="flex: 1; height: 5px; background: #1e293b; border-radius: 999px; overflow: hidden;">
+              <div id="euphoria-stamina-bar" style="width: 100%; height: 100%; background: #38bdf8; transition: width 0.08s;"></div>
+            </div>
+            <span id="euphoria-stamina-val" style="width: 28px; text-align: right; font-size: 10px; color: #7dd3fc;">100%</span>
+          </div>
+        </div>
+
+        <!-- Personality Profile -->
+        <div style="margin-bottom: 8px;">
+          <div style="font-size: 10px; color: #94a3b8; margin-bottom: 3px;">Character Reflex Profile</div>
+          <select id="euphoria-profile-select" style="width: 100%; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 4px 7px; font-size: 11px;">
+            <option value="stuntman">🤸 Stuntman (Balanced)</option>
+            <option value="drunk">🍺 Drunk / Loose</option>
+            <option value="heavy">🗿 Heavy / Tank</option>
+            <option value="injured">🩹 Injured / Fatigued</option>
+          </select>
+        </div>
+
+        <!-- Step Recovery Style -->
+        <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
+          <span style="font-size: 10px; color: #94a3b8;">Recovery</span>
+          <select id="euphoria-step-style" style="flex: 1; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 3px 6px; font-size: 10.5px;">
+            <option value="human" selected>🏃 Human / Athletic Strides</option>
+            <option value="robotic">🤖 Robotic / Tight Stabilizer</option>
+          </select>
+        </div>
+
+        <!-- Get-Up Recovery Mode -->
+        <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
+          <span style="font-size: 10px; color: #94a3b8;">Get-Up</span>
+          <select id="euphoria-getup-mode" style="flex: 1; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 3px 6px; font-size: 10.5px;">
+            <option value="athletic" selected>⬆️ Grounded Athletic Get-Up</option>
+            <option value="stay_down">🩹 Stay Down / Injured Writhe</option>
+          </select>
+          <button id="btn-euphoria-standup" title="Trigger Get-Up recovery now" style="padding: 3px 7px; background: rgba(56, 189, 248, 0.16); border: 1px solid rgba(56, 189, 248, 0.45); color: #7dd3fc; border-radius: 5px; font-size: 10px; font-weight: 700; cursor: pointer;">
+            Stand
+          </button>
+        </div>
+
+        <!-- Autonomous Reflex Toggles -->
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; font-size: 10.5px; color: #cbd5e1; margin-bottom: 9px;">
+          <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;">
+            <input type="checkbox" id="euphoria-autogetup" checked> <span>Auto Get-Up</span>
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;">
+            <input type="checkbox" id="euphoria-grabprops" checked> <span>Grab Props</span>
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer;">
+            <input type="checkbox" id="euphoria-threatbrace" checked> <span>Threat Brace</span>
+          </label>
+        </div>
+
+        <!-- Live Sandbox & Click-to-Hit Controls -->
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px;">
+          <button id="btn-euphoria-sandbox" style="padding: 6px 8px; background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(16, 185, 129, 0.5); color: #6ee7b7; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;">
+            ▶ Live Sandbox
+          </button>
+          <button id="btn-euphoria-hit-mode" style="padding: 6px 8px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;">
+            💥 Click-to-Hit
+          </button>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 7px;">
+          <span style="font-size: 10px; color: #94a3b8;">Hit Force</span>
+          <select id="euphoria-hit-power" style="flex: 1; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 3px 6px; font-size: 10.5px;">
+            <option value="25">Poke / Nudge (25 N·s)</option>
+            <option value="50" selected>Push / Tackle (50 N·s)</option>
+            <option value="150">Heavy Blast (150 N·s)</option>
+          </select>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+          <button id="btn-euphoria-record-take" style="padding: 5px 8px; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; border-radius: 6px; font-size: 10.5px; font-weight: 700; cursor: pointer;">
+            ⏺️ Record Take
+          </button>
+          <button id="btn-euphoria-reset" style="padding: 5px 8px; background: #1e293b; border: 1px solid #334155; color: #cbd5e1; border-radius: 6px; font-size: 10.5px; font-weight: 600; cursor: pointer;">
+            🔄 Reset Session
+          </button>
+        </div>
+      </div>
+
+      <!-- Guided In-Browser MediaPipe 3D Video-to-Physics Studio Modal -->
+      <div id="v2p-modal" style="display: none; position: fixed; inset: 0; z-index: 9999; background: rgba(2, 6, 23, 0.78); backdrop-filter: blur(6px); align-items: center; justify-content: center;">
+        <div style="width: 560px; max-width: 94vw; background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 16px; color: #e2e8f0; box-shadow: 0 24px 60px rgba(0,0,0,0.65);">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+            <div style="font-size: 14px; font-weight: 700; color: #7dd3fc;">🎥 Video-to-Physics Studio (MediaPipe 3D)</div>
+            <button id="btn-close-v2p-modal" style="background: #1e293b; border: 1px solid #334155; color: #94a3b8; border-radius: 4px; width: 26px; height: 26px; cursor: pointer;">&times;</button>
+          </div>
+          <div style="font-size: 11px; color: #94a3b8; margin-bottom: 10px;">Drop an MP4/WebM clip or record from your webcam. MediaPipe extracts 3D body poses in-browser (no server or API key) and converts them into an <strong>Active Animation</strong> physics track.</div>
+
+          <!-- Optional Model Accuracy Selector + Persistent IndexedDB Cache -->
+          <div style="background: rgba(15, 23, 42, 0.9); border: 1px solid #334155; border-radius: 6px; padding: 8px; margin-bottom: 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;">
+              <span style="font-size: 11px; font-weight: 700; color: #e2e8f0;">🧠 3D Pose Model Accuracy</span>
+              <span id="v2p-model-badge" style="font-size: 10px; padding: 2px 7px; border-radius: 999px; background: rgba(56, 189, 248, 0.15); color: #7dd3fc;">Checking cache...</span>
+            </div>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              <select id="v2p-model-select" style="flex: 1; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 5px 8px; font-size: 11px;">
+                <option value="lite">⚡ Lite — Fast (~5.8 MB)</option>
+                <option value="full">🎯 Full — Balanced Accuracy (~9.4 MB)</option>
+                <option value="heavy">🏆 Heavy — Studio 3D Accuracy (~30.6 MB)</option>
+                <option value="gvhmr_local">🚀 RTMW3D-x — Local RTX GPU 3D Mocap Sidecar</option>
+                <option value="flowhmr_local">🌊 FlowHMR — SMPL-H CUDA GPU (Toyxyz RGBMocap)</option>
+              </select>
+              <button id="btn-v2p-download-model" style="display: none; padding: 5px 10px; background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(16, 185, 129, 0.5); color: #6ee7b7; border-radius: 5px; font-size: 11px; font-weight: 700; cursor: pointer;">
+                ⬇️ Download &amp; Apply
+              </button>
+              <button id="btn-v2p-clear-cache" title="Clear locally cached models from IndexedDB" style="padding: 5px 8px; background: transparent; border: 1px solid #334155; color: #94a3b8; border-radius: 5px; font-size: 10px; cursor: pointer;">
+                🗑️
+              </button>
+            </div>
+            <div id="v2p-model-desc" style="font-size: 10px; color: #94a3b8; margin-top: 4px;">Fastest scanning, lightweight (~5.8 MB). Good for quick previews.</div>
+          </div>
+
+          <div style="display: flex; gap: 8px; margin-bottom: 10px;">
+            <label style="flex: 1; text-align: center; padding: 8px; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 6px; font-size: 11px; font-weight: 600; color: #7dd3fc; cursor: pointer;">
+              📁 Upload MP4 / WebM
+              <input type="file" id="v2p-file-input" accept="video/*" style="display: none;">
+            </label>
+            <button id="btn-v2p-webcam" style="flex: 1; padding: 8px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; font-size: 11px; font-weight: 600; color: #fcd34d; cursor: pointer;">
+              📷 Record Webcam (4s)
+            </button>
+          </div>
+
+          <div style="position: relative; width: 100%; height: 260px; background: #020617; border: 1px solid #1e293b; border-radius: 6px; overflow: hidden; display: flex; align-items: center; justify-content: center; margin-bottom: 10px;">
+            <video id="v2p-video" muted playsinline style="display: none;"></video>
+            <canvas id="v2p-canvas" style="max-width: 100%; max-height: 100%; object-fit: contain;"></canvas>
+            <div id="v2p-placeholder" style="position: absolute; font-size: 11px; color: #64748b;">Select a video file or click Record Webcam to preview 3D skeleton tracking</div>
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; margin-bottom: 4px;">
+            <span style="color: #94a3b8;">One-Euro Temporal Smoothing</span>
+            <span id="v2p-smooth-val" style="color: #38bdf8; font-weight: 600;">55%</span>
+          </div>
+          <input type="range" id="v2p-smooth-slider" min="0" max="100" step="5" value="55" style="width: 100%; accent-color: #38bdf8; margin-bottom: 8px;">
+
+          <div style="display: flex; gap: 14px; font-size: 11px; color: #cbd5e1; margin-bottom: 8px;">
+            <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer;">
+              <input type="checkbox" id="v2p-flat-ground" checked> <span>🧱 Flat Ground (y = 0)</span>
+            </label>
+            <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer;">
+              <input type="checkbox" id="v2p-foot-lock" checked> <span>🦶 Foot Lock (Anti-Skate)</span>
+            </label>
+          </div>
+
+          <div style="height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-bottom: 6px;">
+            <div id="v2p-progress-bar" style="width: 0%; height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.1s;"></div>
+          </div>
+          <div id="v2p-status" style="font-size: 10.5px; color: #94a3b8; margin-bottom: 12px;">Ready.</div>
+
+          <div style="display: flex; gap: 8px; justify-content: flex-end;">
+            <button id="btn-v2p-extract" disabled style="padding: 7px 14px; background: #0284c7; border: none; border-radius: 6px; color: #fff; font-size: 11px; font-weight: 700; cursor: pointer; opacity: 0.5;">
+              ⚡ Extract &amp; Import as Active Animation
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Left Viewport Help Tooltip Overlay -->
       <div class="viewport-overlay" id="viewport-tooltip" style="pointer-events: auto; min-width: 220px;">
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
@@ -3147,6 +3358,10 @@
                 <div class="inspector-row">
                   <label><span>Z Axis (Forward / Back)</span><span id="char-pos-z-val" style="color: #60a5fa;">0.00 m</span></label>
                   <input type="range" id="char-pos-z" min="-6" max="6" step="0.05" value="0" style="width: 100%; accent-color: #3b82f6;">
+                </div>
+                <div class="inspector-row" style="margin-top: 4px; padding-top: 4px; border-top: 1px solid #1e293b;">
+                  <label><span>Facing Yaw (Rotate Y) [E]</span><span id="char-yaw-val" style="color: #c084fc;">0°</span></label>
+                  <input type="range" id="char-yaw" min="-180" max="180" step="1" value="0" style="width: 100%; accent-color: #a855f7;">
                 </div>
               </div>
             </div>

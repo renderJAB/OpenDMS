@@ -8,7 +8,7 @@ import { initJoltPhysics, stepJoltPhysics, setJoltGroundMaterial, cleanupJolt } 
 import { JoltCharacter } from './core/characterJolt.js';
 import { initPhysxPhysics, stepPhysxPhysics, setPhysxGroundMaterial, cleanupPhysx } from './core/physicsPhysx.js';
 import { PhysXCharacter } from './core/characterPhysx.js';
-import { PropsManager } from './core/props.js';
+import { PropsManager, FLUID_PRESETS, ENDORPHIN_MATERIALS } from './core/props.js';
 import { BiomechanicalCharacter, SKELETON_TREE, ENDORPHIN_ACTIVE_POSES, JOINT_CONFIGS, getJointConfigForBone, clampBoneEulerRotation, NATURAL_STANCE_ROTATIONS } from './core/character.js';
 import { DMSBehaviorEngine, ENDORPHIN_BEHAVIOR_CATEGORIES, getBehaviorDefaultMaskLabel, BEHAVIOR_DEFINITIONS, SELECTION_SETS } from './dms/behaviors.js';
 import { TimelineEngine } from './dms/timeline.js';
@@ -21,12 +21,16 @@ import { MixamoCharacterBridge } from './core/mixamo.js';
 import { AIStuntDirector } from './dms/aiStuntDirector.js';
 import { AnimationRetargeter, ENDORPHIN_MOCAP_LIBRARY } from './parsers/animationRetargeter.js';
 import { ENDORPHIN_POSES_LIBRARY, applyPosePresetToCharacter } from './parsers/poseLibrary.js';
+import { VideoToPhysicsExtractor, V2P_MODELS, V2PModelCache } from './parsers/videoToPhysics.js';
 import { HistoryManager } from './dms/history.js';
 
 let currentEngineName = 'rapier';
 let currentStepPhysicsFn = stepPhysics;
 let currentSetGroundMaterialFn = setGroundMaterial;
 let currentEngineData = null;
+let euphoriaHitMode = false;
+let playbackTimer = 0;
+let updateEuphoriaHudFn = () => {};
 
 export const historyManager = new HistoryManager({ maxSteps: 50 });
 window.historyManager = historyManager;
@@ -430,6 +434,11 @@ async function init() {
       renderLayerInspector();
       renderSceneOutliner();
       updateSimulationStatusUI();
+      if (mixamoBridge && mixamoBridge.isVisible) mixamoBridge.update();
+      if (actor2MixamoBridge && actor2MixamoBridge.isVisible) actor2MixamoBridge.update();
+      if (isPoseMode && selectedPoseBone) {
+        selectPoseBone(selectedPoseBone);
+      }
       if (charGizmoAnchor && character?.spawnOffset) {
         charGizmoAnchor.position.set(character.spawnOffset.x, character.spawnOffset.y + 0.95, character.spawnOffset.z);
       }
@@ -474,10 +483,731 @@ async function init() {
 
   window.addEventListener('resize', onWindowResize);
 
+  // Endorphin DMS Telemetry Overlay (COM, Capture Point, Live Contact Markers)
+  let showDmsTelemetry = false;
+  const dmsTelemetryGroup = new THREE.Group();
+  dmsTelemetryGroup.visible = false;
+  scene.add(dmsTelemetryGroup);
+
+  const comSphere = new THREE.Mesh(
+    new THREE.SphereGeometry(0.055, 16, 16),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, depthTest: false, transparent: true, opacity: 0.92 })
+  );
+  comSphere.renderOrder = 999;
+  dmsTelemetryGroup.add(comSphere);
+
+  const plumbGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0)]);
+  const plumbLine = new THREE.Line(
+    plumbGeo,
+    new THREE.LineBasicMaterial({ color: 0x38bdf8, depthTest: false, transparent: true, opacity: 0.7 })
+  );
+  plumbLine.renderOrder = 998;
+  dmsTelemetryGroup.add(plumbLine);
+
+  const cpRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.07, 0.11, 24),
+    new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.9 })
+  );
+  cpRing.rotation.x = -Math.PI / 2;
+  cpRing.renderOrder = 999;
+  dmsTelemetryGroup.add(cpRing);
+
+  // True Dynamic ZMP sphere (magenta when inside Support Polygon, red when tipping outside)
+  const zmpSphere = new THREE.Mesh(
+    new THREE.SphereGeometry(0.045, 14, 14),
+    new THREE.MeshBasicMaterial({ color: 0xe879f9, depthTest: false, transparent: true, opacity: 0.95 })
+  );
+  zmpSphere.renderOrder = 1000;
+  dmsTelemetryGroup.add(zmpSphere);
+
+  // 2D Convex Support Polygon ground outline (max 10 vertices)
+  const polyPositions = new Float32Array(10 * 3);
+  const polyGeo = new THREE.BufferGeometry();
+  polyGeo.setAttribute('position', new THREE.BufferAttribute(polyPositions, 3));
+  polyGeo.setDrawRange(0, 0);
+  const supportPolyLine = new THREE.LineLoop(
+    polyGeo,
+    new THREE.LineBasicMaterial({ color: 0x22c55e, depthTest: false, transparent: true, opacity: 0.9 })
+  );
+  supportPolyLine.renderOrder = 998;
+  dmsTelemetryGroup.add(supportPolyLine);
+
+  const contactMarkerPool = [];
+  for (let i = 0; i < 8; i++) {
+    const m = new THREE.Mesh(
+      new THREE.SphereGeometry(0.045, 12, 12),
+      new THREE.MeshBasicMaterial({ color: 0x22c55e, depthTest: false, transparent: true, opacity: 0.9 })
+    );
+    m.visible = false;
+    m.renderOrder = 999;
+    dmsTelemetryGroup.add(m);
+    contactMarkerPool.push(m);
+  }
+
+  const btnDmsTel = document.getElementById('btn-toggle-dms-telemetry');
+  const lblDmsTel = document.getElementById('dms-telemetry-label');
+  if (btnDmsTel) {
+    btnDmsTel.addEventListener('click', () => {
+      showDmsTelemetry = !showDmsTelemetry;
+      dmsTelemetryGroup.visible = showDmsTelemetry;
+      if (lblDmsTel) lblDmsTel.textContent = showDmsTelemetry ? 'DMS Telemetry: ON' : 'DMS Telemetry: OFF';
+      btnDmsTel.style.color = showDmsTelemetry ? '#38bdf8' : '#94a3b8';
+      btnDmsTel.style.borderColor = showDmsTelemetry ? '#38bdf8' : '#334155';
+    });
+  }
+
+  // --- 1-CLICK VIEWPORT WEBM VIDEO RECORDER (Modernized Endorphin Direct Video Export) ---
+  let viewportRecorder = null;
+  let recordedVideoChunks = [];
+  const btnRecordWebm = document.getElementById('btn-record-webm');
+  const lblRecordWebm = document.getElementById('record-webm-label');
+  if (btnRecordWebm) {
+    btnRecordWebm.addEventListener('click', () => {
+      if (viewportRecorder && viewportRecorder.state === 'recording') {
+        viewportRecorder.stop();
+        return;
+      }
+      try {
+        const stream = renderer.domElement.captureStream(60);
+        const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+        recordedVideoChunks = [];
+        viewportRecorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8_000_000 });
+        viewportRecorder.ondataavailable = (ev) => { if (ev.data.size > 0) recordedVideoChunks.push(ev.data); };
+        viewportRecorder.onstop = () => {
+          const blob = new Blob(recordedVideoChunks, { type: 'video/webm' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `opendms_render_${Date.now()}.webm`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          if (lblRecordWebm) lblRecordWebm.textContent = 'Record Video';
+          btnRecordWebm.style.background = 'rgba(239, 68, 68, 0.14)';
+          showNotification('Exported 3D viewport video (.webm)!', 'success');
+        };
+        viewportRecorder.start();
+        if (lblRecordWebm) lblRecordWebm.textContent = '⏹ Stop & Save';
+        btnRecordWebm.style.background = 'rgba(239, 68, 68, 0.45)';
+        showNotification('Recording 3D viewport @ 60fps — click Stop & Save when finished!', 'info');
+      } catch (err) {
+        showNotification(`Video recording error: ${err.message}`, 'error');
+      }
+    });
+  }
+
+  // --- GUIDED IN-BROWSER MEDIAPIPE 3D VIDEO-TO-PHYSICS STUDIO ---
+  const v2pExtractor = new VideoToPhysicsExtractor();
+  const v2pModal = document.getElementById('v2p-modal');
+  const v2pVideo = document.getElementById('v2p-video');
+  const v2pCanvas = document.getElementById('v2p-canvas');
+  const v2pPlaceholder = document.getElementById('v2p-placeholder');
+  const v2pFileInput = document.getElementById('v2p-file-input');
+  const v2pWebcamBtn = document.getElementById('btn-v2p-webcam');
+  const v2pExtractBtn = document.getElementById('btn-v2p-extract');
+  const v2pSmoothSlider = document.getElementById('v2p-smooth-slider');
+  const v2pSmoothVal = document.getElementById('v2p-smooth-val');
+  const v2pProgressBar = document.getElementById('v2p-progress-bar');
+  const v2pStatus = document.getElementById('v2p-status');
+  const v2pModelSelect = document.getElementById('v2p-model-select');
+  const v2pModelBadge = document.getElementById('v2p-model-badge');
+  const v2pModelDesc = document.getElementById('v2p-model-desc');
+  const v2pDownloadModelBtn = document.getElementById('btn-v2p-download-model');
+  const v2pClearCacheBtn = document.getElementById('btn-v2p-clear-cache');
+  let v2pClipName = 'Video-to-Physics Clip';
+  let v2pObjectUrl = null;
+  let v2pCurrentBlob = null;
+
+  const refreshV2PModelUI = async () => {
+    const tier = v2pModelSelect?.value || v2pExtractor.activeTier || 'lite';
+    const def = V2P_MODELS[tier] || V2P_MODELS.lite;
+    if (v2pModelDesc) v2pModelDesc.textContent = def.desc;
+
+    if (def.isLocalSidecar) {
+      if (v2pDownloadModelBtn) v2pDownloadModelBtn.style.display = 'none';
+      if (v2pModelBadge) {
+        v2pModelBadge.textContent = 'Checking localhost:8001...';
+        v2pModelBadge.style.background = 'rgba(56, 189, 248, 0.16)';
+        v2pModelBadge.style.color = '#7dd3fc';
+      }
+      try {
+        const res = await fetch('http://localhost:8001/health');
+        if (res.ok) {
+          const info = await res.json();
+          if (def.sidecarBackend === 'flowhmr') {
+            if (v2pModelBadge) {
+              if (info.flowhmrReady) {
+                v2pModelBadge.textContent = '🟢 FlowHMR SMPL-H CUDA Ready';
+                v2pModelBadge.style.background = 'rgba(16, 185, 129, 0.18)';
+                v2pModelBadge.style.color = '#6ee7b7';
+              } else {
+                const miss = Array.isArray(info.flowhmrMissing) && info.flowhmrMissing.length > 0
+                  ? info.flowhmrMissing.join(', ')
+                  : 'Installing CUDA venv...';
+                v2pModelBadge.textContent = `🟡 Missing Gated Files: ${miss}`;
+                v2pModelBadge.style.background = 'rgba(245, 158, 11, 0.16)';
+                v2pModelBadge.style.color = '#fcd34d';
+              }
+            }
+          } else if (v2pModelBadge) {
+            v2pModelBadge.textContent = `🟢 Sidecar Online (${info.backend || 'SMPL'})`;
+            v2pModelBadge.style.background = 'rgba(16, 185, 129, 0.18)';
+            v2pModelBadge.style.color = '#6ee7b7';
+          }
+          v2pExtractor.activeTier = tier;
+          V2PModelCache.setSavedTier(tier);
+          return;
+        }
+      } catch {}
+      if (v2pModelBadge) {
+        v2pModelBadge.textContent = '⚪ Offline (Run scripts/gvhmr_sidecar.py)';
+        v2pModelBadge.style.background = 'rgba(239, 68, 68, 0.16)';
+        v2pModelBadge.style.color = '#fca5a5';
+      }
+      return;
+    }
+
+    const isCached = await V2PModelCache.hasModel(tier);
+    if (v2pModelBadge) {
+      if (isCached) {
+        v2pModelBadge.textContent = '✅ Cached Locally (Active)';
+        v2pModelBadge.style.background = 'rgba(16, 185, 129, 0.18)';
+        v2pModelBadge.style.color = '#6ee7b7';
+      } else {
+        v2pModelBadge.textContent = `⬇️ Not Downloaded (~${def.sizeMB} MB)`;
+        v2pModelBadge.style.background = 'rgba(245, 158, 11, 0.16)';
+        v2pModelBadge.style.color = '#fcd34d';
+      }
+    }
+    if (v2pDownloadModelBtn) {
+      v2pDownloadModelBtn.style.display = isCached ? 'none' : 'inline-block';
+    }
+    if (isCached) {
+      v2pExtractor.activeTier = tier;
+      V2PModelCache.setSavedTier(tier);
+    }
+  };
+
+  if (v2pModelSelect) {
+    v2pModelSelect.value = V2PModelCache.getSavedTier();
+    v2pModelSelect.addEventListener('change', () => refreshV2PModelUI());
+  }
+
+  v2pDownloadModelBtn?.addEventListener('click', async () => {
+    const tier = v2pModelSelect?.value || 'heavy';
+    const def = V2P_MODELS[tier];
+    if (!def) return;
+    const ok = window.confirm(
+      `Download MediaPipe 3D Pose "${def.name}" (~${def.sizeMB} MB)?\n\nIt will be stored permanently in your browser's local IndexedDB cache and automatically applied for all future Video-to-Physics extractions.`
+    );
+    if (!ok) return;
+    v2pDownloadModelBtn.disabled = true;
+    try {
+      await v2pExtractor.downloadAndCacheModel(
+        tier,
+        (pct) => { if (v2pProgressBar) v2pProgressBar.style.width = `${Math.round(pct * 100)}%`; },
+        (msg) => { if (v2pStatus) v2pStatus.textContent = msg; }
+      );
+      await refreshV2PModelUI();
+      showNotification(`Downloaded & activated ${def.name} 3D Pose model!`, 'success');
+    } catch (err) {
+      if (v2pStatus) v2pStatus.textContent = `Download error: ${err.message}`;
+    } finally {
+      v2pDownloadModelBtn.disabled = false;
+    }
+  });
+
+  v2pClearCacheBtn?.addEventListener('click', async () => {
+    if (!window.confirm('Clear all locally cached MediaPipe 3D Pose models from browser storage?')) return;
+    await V2PModelCache.clearAll();
+    v2pExtractor.loadedTier = null;
+    if (v2pStatus) v2pStatus.textContent = 'Cleared cached 3D Pose models.';
+    await refreshV2PModelUI();
+  });
+
+  document.getElementById('btn-open-v2p-modal')?.addEventListener('click', () => {
+    if (v2pModal) v2pModal.style.display = 'flex';
+    if (v2pModelSelect) v2pModelSelect.value = V2PModelCache.getSavedTier();
+    refreshV2PModelUI();
+  });
+  document.getElementById('btn-close-v2p-modal')?.addEventListener('click', () => {
+    v2pExtractor.cancelRequested = true;
+    if (v2pModal) v2pModal.style.display = 'none';
+  });
+  v2pSmoothSlider?.addEventListener('input', (e) => {
+    if (v2pSmoothVal) v2pSmoothVal.textContent = `${e.target.value}%`;
+  });
+
+  const loadVideoIntoV2P = (blobOrFile, name) => {
+    if (v2pObjectUrl) URL.revokeObjectURL(v2pObjectUrl);
+    v2pCurrentBlob = blobOrFile;
+    v2pObjectUrl = URL.createObjectURL(blobOrFile);
+    v2pClipName = name || 'Video-to-Physics Clip';
+    if (v2pVideo) {
+      v2pVideo.src = v2pObjectUrl;
+      v2pVideo.onloadeddata = () => {
+        if (v2pPlaceholder) v2pPlaceholder.style.display = 'none';
+        if (v2pCanvas && v2pVideo.videoWidth > 0) {
+          v2pCanvas.width = v2pVideo.videoWidth;
+          v2pCanvas.height = v2pVideo.videoHeight;
+          v2pCanvas.getContext('2d')?.drawImage(v2pVideo, 0, 0, v2pCanvas.width, v2pCanvas.height);
+        }
+        if (v2pExtractBtn) { v2pExtractBtn.disabled = false; v2pExtractBtn.style.opacity = '1'; }
+        if (v2pStatus) v2pStatus.textContent = `Loaded "${v2pClipName}" (${(v2pVideo.duration || 0).toFixed(1)}s). Click Extract to run MediaPipe 3D pose tracking.`;
+      };
+    }
+  };
+
+  v2pFileInput?.addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadVideoIntoV2P(f, f.name.replace(/\.[^.]+$/, ''));
+  });
+
+  v2pWebcamBtn?.addEventListener('click', async () => {
+    try {
+      if (v2pStatus) v2pStatus.textContent = 'Requesting webcam access (4-second capture)...';
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+      const chunks = [];
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+      rec.onstop = () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        loadVideoIntoV2P(blob, `Webcam Capture ${new Date().toLocaleTimeString()}`);
+      };
+      rec.start();
+      if (v2pStatus) v2pStatus.textContent = '🔴 Recording webcam for 4 seconds...';
+      setTimeout(() => { if (rec.state === 'recording') rec.stop(); }, 4000);
+    } catch (err) {
+      if (v2pStatus) v2pStatus.textContent = `Webcam error: ${err.message}`;
+    }
+  });
+
+  v2pExtractBtn?.addEventListener('click', async () => {
+    if (!v2pVideo || !v2pVideo.src) return;
+    const selectedTier = v2pModelSelect?.value || v2pExtractor.activeTier || 'lite';
+    const def = V2P_MODELS[selectedTier] || V2P_MODELS.lite;
+
+    if (!def.isLocalSidecar) {
+      const alreadyCached = await V2PModelCache.hasModel(selectedTier);
+      if (!alreadyCached) {
+        const ok = window.confirm(
+          `"${def.name}" (~${def.sizeMB} MB) is not downloaded yet.\n\nDownload and cache it locally now so OpenDMS automatically uses it?`
+        );
+        if (!ok) return;
+      }
+    }
+
+    v2pExtractBtn.disabled = true;
+    v2pExtractBtn.style.opacity = '0.5';
+    try {
+      const smoothing = (parseFloat(v2pSmoothSlider?.value) || 55) / 100.0;
+      const flatGround = document.getElementById('v2p-flat-ground')?.checked !== false;
+      const footLock = document.getElementById('v2p-foot-lock')?.checked !== false;
+      const clip = def.isLocalSidecar
+        ? await v2pExtractor.extractViaLocalHMRSidecar(v2pCurrentBlob, {
+            clipName: v2pClipName,
+            sidecarBackend: def.sidecarBackend || 'rtmw3d',
+            fps: 30,
+            smoothing,
+            flatGround,
+            footLock,
+            onStatus: (msg) => { if (v2pStatus) v2pStatus.textContent = msg; },
+            onProgress: (p) => { if (v2pProgressBar) v2pProgressBar.style.width = `${Math.round(p * 100)}%`; }
+          })
+        : await v2pExtractor.extractFromVideo(v2pVideo, v2pCanvas, {
+            clipName: v2pClipName,
+            modelTier: selectedTier,
+            fps: 30,
+            smoothing,
+            flatGround,
+            footLock,
+            onStatus: (msg) => { if (v2pStatus) v2pStatus.textContent = msg; },
+            onProgress: (p, cur, tot) => {
+              if (v2pProgressBar) v2pProgressBar.style.width = `${Math.round(p * 100)}%`;
+              if (tot > 1 && v2pStatus) v2pStatus.textContent = `Tracking 3D pose (${def.name}): frame ${cur} / ${tot} (${Math.round(p * 100)}%)`;
+            }
+          });
+
+      await refreshV2PModelUI();
+
+      if (!clip || !clip.frames || clip.frames.length === 0) {
+        if (v2pStatus) v2pStatus.textContent = 'No pose detected in video. Try a clearer full-body clip or switch to the Heavy model.';
+        return;
+      }
+
+      // Register clip on timeline (registerCustomAnimation expects the single clipData object!)
+      const targetActor = timeline?.activeActorId || 'actor-1';
+      timeline.registerCustomAnimation(clip);
+      const durFrames = Math.max(30, Math.round(clip.frames.length * (timeline.fps / clip.fps)));
+      if (durFrames > timeline.totalFrames) timeline.totalFrames = durFrames;
+
+      historyManager.pushState(`Import Video-to-Physics: ${clip.name}`);
+      timeline.addLayer({
+        name: `🎥 ${clip.name}`,
+        type: 'ANIMATION',
+        actorId: targetActor,
+        clipId: clip.id,
+        animType: 'custom',
+        animSimMode: 'active',
+        muscleStrength: 1.0,
+        muscleStiffness: 1.0,
+        startFrame: 0,
+        endFrame: durFrames,
+        blendIn: 0,
+        blendOut: 10,
+        color: '#0ea5e9'
+      });
+
+      timeline.invalidateSimulation();
+      timeline.seek(0);
+      renderTimelineLayers();
+      renderLayerInspector();
+      updateSimulationStatusUI();
+      if (v2pModal) v2pModal.style.display = 'none';
+      showNotification(`Imported "${clip.name}" (${clip.frames.length} frames, ${def.name}) — press Ctrl+Space to simulate!`, 'success');
+    } catch (err) {
+      if (v2pStatus) v2pStatus.textContent = `Extraction error: ${err.message}`;
+    } finally {
+      v2pExtractBtn.disabled = false;
+      v2pExtractBtn.style.opacity = '1';
+    }
+  });
+
+  function updateDmsTelemetryOverlay() {
+    if (!showDmsTelemetry) return;
+    const activeChar = getActiveCharacter();
+    const s = activeChar?.sensors;
+    if (!s) {
+      dmsTelemetryGroup.visible = false;
+      return;
+    }
+    dmsTelemetryGroup.visible = true;
+    const com = s.centerOfMass;
+    const gY = s.groundSurfaceY ?? 0.0;
+    comSphere.position.set(com.x, com.y, com.z);
+
+    const posAttr = plumbLine.geometry.attributes.position;
+    posAttr.setXYZ(0, com.x, com.y, com.z);
+    posAttr.setXYZ(1, com.x, gY + 0.01, com.z);
+    posAttr.needsUpdate = true;
+
+    const cp = s.capturePoint || com;
+    cpRing.position.set(cp.x, gY + 0.015, cp.z);
+
+    // Update True Dynamic ZMP sphere & color (magenta inside polygon, red outside)
+    const zmp = s.zmp || com;
+    zmpSphere.position.set(zmp.x, gY + 0.025, zmp.z);
+    const zmpStable = (s.zmpStabilityMargin ?? 0) >= 0;
+    zmpSphere.material.color.setHex(zmpStable ? 0xe879f9 : 0xef4444);
+
+    // Update 2D Convex Support Polygon outline
+    const poly = s.supportPolygon || [];
+    if (poly.length >= 3) {
+      const pAttr = supportPolyLine.geometry.attributes.position;
+      const count = Math.min(10, poly.length);
+      for (let i = 0; i < count; i++) {
+        pAttr.setXYZ(i, poly[i].x, gY + 0.012, poly[i].z);
+      }
+      pAttr.needsUpdate = true;
+      supportPolyLine.geometry.setDrawRange(0, count);
+      supportPolyLine.visible = true;
+      supportPolyLine.material.color.setHex(zmpStable ? 0x22c55e : 0xf97316);
+    } else {
+      supportPolyLine.visible = false;
+    }
+
+    const pts = s.contactPoints || [];
+    for (let i = 0; i < contactMarkerPool.length; i++) {
+      const m = contactMarkerPool[i];
+      if (i < pts.length) {
+        m.visible = true;
+        m.position.set(pts[i].x, pts[i].y, pts[i].z);
+        const isFoot = pts[i].bodyName?.includes('Foot');
+        m.material.color.setHex(isFoot ? 0x22c55e : 0xef4444);
+      } else {
+        m.visible = false;
+      }
+    }
+  }
+
+  // ============================================================================
+  // CLEAN-ROOM EUPHORIA REAL-TIME REACTIVE ENGINE CONTROLS & REFLEX HUD
+  // ============================================================================
+  euphoriaHitMode = false;
+  const euphoriaPanel = document.getElementById('euphoria-panel');
+  const euphoriaPillBtn = document.getElementById('btn-toggle-euphoria-panel');
+  const euphoriaPillLabel = document.getElementById('euphoria-pill-label');
+  const euphoriaEnableToggle = document.getElementById('euphoria-enable-toggle');
+  const euphoriaProfileSelect = document.getElementById('euphoria-profile-select');
+  const euphoriaStepStyle = document.getElementById('euphoria-step-style');
+  const euphoriaGetUpMode = document.getElementById('euphoria-getup-mode');
+  const btnEuphoriaStandUp = document.getElementById('btn-euphoria-standup');
+  const euphoriaAutoGetUp = document.getElementById('euphoria-autogetup');
+  const euphoriaGrabProps = document.getElementById('euphoria-grabprops');
+  const euphoriaThreatBrace = document.getElementById('euphoria-threatbrace');
+  const btnEuphoriaSandbox = document.getElementById('btn-euphoria-sandbox');
+  const btnEuphoriaHitMode = document.getElementById('btn-euphoria-hit-mode');
+  const euphoriaHitPower = document.getElementById('euphoria-hit-power');
+  const btnEuphoriaRecordTake = document.getElementById('btn-euphoria-record-take');
+  const btnEuphoriaReset = document.getElementById('btn-euphoria-reset');
+
+  const euphoriaStateBadge = document.getElementById('euphoria-state-badge');
+  const euphoriaHitBone = document.getElementById('euphoria-hit-bone');
+  const euphoriaReason = document.getElementById('euphoria-reason');
+  const euphoriaTraumaBar = document.getElementById('euphoria-trauma-bar');
+  const euphoriaTraumaVal = document.getElementById('euphoria-trauma-val');
+  const euphoriaStaminaBar = document.getElementById('euphoria-stamina-bar');
+  const euphoriaStaminaVal = document.getElementById('euphoria-stamina-val');
+
+  function syncEuphoriaUI() {
+    const brain = timeline.getEuphoriaBrain();
+    if (!brain) return;
+    if (euphoriaEnableToggle) euphoriaEnableToggle.checked = brain.enabled;
+    if (euphoriaProfileSelect) euphoriaProfileSelect.value = brain.profileId;
+    if (euphoriaAutoGetUp) euphoriaAutoGetUp.checked = brain.autoGetUp;
+    if (euphoriaGrabProps) euphoriaGrabProps.checked = brain.grabProps;
+    if (euphoriaThreatBrace) euphoriaThreatBrace.checked = brain.threatBrace;
+    if (euphoriaPillLabel) {
+      euphoriaPillLabel.textContent = timeline.isLiveSandbox
+        ? 'Reflex Engine: LIVE'
+        : (brain.enabled ? 'Reflex Engine: ON' : 'Reflex Engine: OFF');
+    }
+    if (btnEuphoriaSandbox) {
+      btnEuphoriaSandbox.textContent = timeline.isLiveSandbox ? '⏹ Stop Sandbox' : '▶ Live Sandbox';
+      btnEuphoriaSandbox.style.background = timeline.isLiveSandbox ? 'rgba(239, 68, 68, 0.22)' : 'rgba(16, 185, 129, 0.18)';
+      btnEuphoriaSandbox.style.borderColor = timeline.isLiveSandbox ? 'rgba(239, 68, 68, 0.6)' : 'rgba(16, 185, 129, 0.5)';
+      btnEuphoriaSandbox.style.color = timeline.isLiveSandbox ? '#fca5a5' : '#6ee7b7';
+    }
+    if (btnEuphoriaHitMode) {
+      btnEuphoriaHitMode.textContent = euphoriaHitMode ? '💥 Hit Mode: ON' : '💥 Click-to-Hit';
+      btnEuphoriaHitMode.style.background = euphoriaHitMode ? 'rgba(245, 158, 11, 0.34)' : 'rgba(245, 158, 11, 0.14)';
+      btnEuphoriaHitMode.style.borderColor = euphoriaHitMode ? '#fbbf24' : 'rgba(245, 158, 11, 0.45)';
+    }
+    if (btnEuphoriaRecordTake) {
+      btnEuphoriaRecordTake.textContent = timeline.isRecordingTake
+        ? `⏹ Bake (${timeline.recordedTakeFrames.length}f)`
+        : '⏺️ Record Take';
+    }
+  }
+  window._syncEuphoriaUI = syncEuphoriaUI;
+
+  function updateEuphoriaHud() {
+    if (!euphoriaPanel || euphoriaPanel.style.display === 'none') return;
+    const brain = timeline.getEuphoriaBrain();
+    if (!brain) return;
+    const hud = brain.getHudState();
+    if (euphoriaStateBadge) {
+      euphoriaStateBadge.textContent = `${hud.icon} ${hud.label}`;
+      euphoriaStateBadge.style.color = hud.color;
+    }
+    if (euphoriaHitBone) euphoriaHitBone.textContent = hud.lastHitBone ? `Hit: ${hud.lastHitBone}` : 'Hit: —';
+    if (euphoriaReason) euphoriaReason.textContent = hud.reason;
+    const tPct = Math.round((hud.trauma || 0) * 100);
+    const sPct = Math.round((hud.stamina || 0) * 100);
+    if (euphoriaTraumaBar) euphoriaTraumaBar.style.width = `${tPct}%`;
+    if (euphoriaTraumaVal) euphoriaTraumaVal.textContent = `${tPct}%`;
+    if (euphoriaStaminaBar) euphoriaStaminaBar.style.width = `${sPct}%`;
+    if (euphoriaStaminaVal) euphoriaStaminaVal.textContent = `${sPct}%`;
+    if (timeline.isRecordingTake && btnEuphoriaRecordTake) {
+      btnEuphoriaRecordTake.textContent = `⏹ Bake (${timeline.recordedTakeFrames.length}f)`;
+    }
+  }
+  updateEuphoriaHudFn = updateEuphoriaHud;
+
+  euphoriaPillBtn?.addEventListener('click', () => {
+    if (!euphoriaPanel) return;
+    const opening = euphoriaPanel.style.display === 'none';
+    euphoriaPanel.style.display = opening ? 'block' : 'none';
+    syncEuphoriaUI();
+    updateEuphoriaHud();
+  });
+
+  euphoriaEnableToggle?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) {
+      brain.enabled = e.target.checked;
+      if (brain.enabled) brain.reset();
+    }
+    syncEuphoriaUI();
+  });
+
+  euphoriaProfileSelect?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.setProfile(e.target.value);
+    syncEuphoriaUI();
+  });
+
+  euphoriaStepStyle?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.stepStyle = e.target.value;
+    e.target.blur();
+  });
+
+  euphoriaGetUpMode?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.getUpMode = e.target.value;
+    e.target.blur();
+  });
+
+  btnEuphoriaStandUp?.addEventListener('click', () => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) {
+      brain.requestManualGetUp();
+      updateEuphoriaHud();
+    }
+  });
+
+  euphoriaAutoGetUp?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.autoGetUp = e.target.checked;
+  });
+
+  euphoriaGrabProps?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.grabProps = e.target.checked;
+  });
+
+  euphoriaThreatBrace?.addEventListener('change', (e) => {
+    const brain = timeline.getEuphoriaBrain();
+    if (brain) brain.threatBrace = e.target.checked;
+  });
+
+  btnEuphoriaSandbox?.addEventListener('click', () => {
+    const brain = timeline.getEuphoriaBrain();
+    if (!timeline.isLiveSandbox) {
+      if (brain && !brain.enabled) brain.enabled = true;
+      timeline.isPlaying = false;
+      timeline.isBakingLive = false;
+      timeline.isLiveSandbox = true;
+      for (const actor of timeline.getAllActors()) {
+        if (actor.character?.isKinematic && typeof actor.character.setDynamicMode === 'function') {
+          actor.character.setDynamicMode(true);
+        }
+      }
+      brain?.reset();
+      showNotification('🧠 Reflex Engine Live Sandbox started — enable Click-to-Hit or drop props to test live reflexes!', 'success');
+    } else {
+      timeline.isLiveSandbox = false;
+      if (timeline.isRecordingTake) {
+        const clip = timeline.stopAndBakeTakeRecording();
+        if (clip) {
+          const durFrames = Math.max(30, clip.totalFrames);
+          if (durFrames > timeline.totalFrames) timeline.totalFrames = durFrames;
+          timeline.addLayer({
+            type: 'ANIMATION',
+            actorId: timeline.activeActorId || 'actor-1',
+            name: `🧠 ${clip.name}`,
+            animName: clip.id,
+            animMode: 'active',
+            startFrame: 0,
+            endFrame: Math.min(timeline.totalFrames, durFrames),
+            blendIn: 0,
+            blendOut: 10,
+            muscleStrength: 1.0
+          });
+          updateTimelineUI();
+          showNotification(`Baked Reflex Take (${clip.totalFrames} frames) onto Timeline!`, 'success');
+        }
+      }
+    }
+    syncEuphoriaUI();
+  });
+
+  btnEuphoriaHitMode?.addEventListener('click', () => {
+    euphoriaHitMode = !euphoriaHitMode;
+    renderer.domElement.style.cursor = euphoriaHitMode ? 'crosshair' : '';
+    if (euphoriaHitMode && !timeline.isLiveSandbox) {
+      const brain = timeline.getEuphoriaBrain();
+      if (brain) brain.enabled = true;
+      timeline.isPlaying = false;
+      timeline.isBakingLive = false;
+      timeline.isLiveSandbox = true;
+      for (const actor of timeline.getAllActors()) {
+        if (actor.character?.isKinematic && typeof actor.character.setDynamicMode === 'function') {
+          actor.character.setDynamicMode(true);
+        }
+      }
+    }
+    syncEuphoriaUI();
+    if (euphoriaHitMode) {
+      showNotification('💥 Click-to-Hit ON — click any body part on the character to push/hit it live!', 'info');
+    }
+  });
+
+  btnEuphoriaRecordTake?.addEventListener('click', () => {
+    if (!timeline.isRecordingTake) {
+      if (!timeline.isLiveSandbox) {
+        const brain = timeline.getEuphoriaBrain();
+        if (brain) brain.enabled = true;
+        timeline.isLiveSandbox = true;
+      }
+      timeline.startTakeRecording();
+      showNotification('⏺️ Recording live Reflex Take... click again to bake onto Timeline!', 'info');
+    } else {
+      const clip = timeline.stopAndBakeTakeRecording();
+      if (clip) {
+        const durFrames = Math.max(30, clip.totalFrames);
+        if (durFrames > timeline.totalFrames) timeline.totalFrames = durFrames;
+        timeline.addLayer({
+          type: 'ANIMATION',
+          actorId: timeline.activeActorId || 'actor-1',
+          name: `🧠 ${clip.name}`,
+          animName: clip.id,
+          animMode: 'active',
+          startFrame: 0,
+          endFrame: Math.min(timeline.totalFrames, durFrames),
+          blendIn: 0,
+          blendOut: 10,
+          muscleStrength: 1.0
+        });
+        updateTimelineUI();
+        showNotification(`Baked Reflex Take (${clip.totalFrames} frames) as an Active Animation track!`, 'success');
+      }
+    }
+    syncEuphoriaUI();
+  });
+
+  btnEuphoriaReset?.addEventListener('click', () => {
+    const wasSandbox = timeline.isLiveSandbox;
+    // Full clean session reset: zero all velocities, props, sensors, dynamicBalance, and reflex state
+    timeline.isRecordingTake = false;
+    timeline.recordedTakeFrames = [];
+    timeline._takeBasePelvis = null;
+    timeline._sandboxTime = 0;
+    playbackTimer = 0;
+    timeline.resetSimulation();
+    for (const actor of timeline.getAllActors()) {
+      if (actor.character) {
+        if (typeof actor.character.resetToNaturalStance === 'function') {
+          actor.character.resetToNaturalStance();
+        } else if (typeof actor.character.resetToTPose === 'function') {
+          actor.character.resetToTPose();
+        }
+        if (actor.character.sensors) actor.character.sensors.reset();
+        if (actor.character.dynamicBalance) actor.character.dynamicBalance.reset();
+        if (wasSandbox && typeof actor.character.setDynamicMode === 'function') {
+          actor.character.setDynamicMode(true);
+        }
+      }
+      actor.dmsEngine?.reset?.();
+      actor.euphoriaBrain?.reset?.();
+    }
+    timeline.isLiveSandbox = wasSandbox;
+    if (mixamoBridge && mixamoBridge.isVisible) mixamoBridge.update();
+    if (actor2MixamoBridge && actor2MixamoBridge.isVisible) actor2MixamoBridge.update();
+    syncEuphoriaUI();
+    updateEuphoriaHud();
+    updateTimelineUI();
+    updateSimulationStatusUI();
+    showNotification('🔄 Reflex session cleanly reset to upright stance.', 'info');
+  });
+
   // 4. Main Animation & Live Simulation Render Loop (Exact 60Hz Real-Time Accumulator)
-  let playbackTimer = 0;
+  playbackTimer = 0;
   function animate() {
     requestAnimationFrame(animate);
+    updateDmsTelemetryOverlay();
+    updateEuphoriaHud();
 
     const delta = Math.min(clock.getDelta(), 0.1);
     const speed = timeline.playbackSpeed || 1.0;
@@ -491,7 +1221,13 @@ async function init() {
         playbackTimer -= frameInterval;
         stepsThisTick++;
 
-        timeline.stepSingleSimulationFrame(timeline.currentFrame, currentStepPhysicsFn);
+        try {
+          timeline.stepSingleSimulationFrame(timeline.currentFrame, currentStepPhysicsFn);
+        } catch (err) {
+          console.error('[OpenDMS] Simulation step error:', err);
+          timeline.isBakingLive = false;
+          break;
+        }
         timeline.currentFrame++;
 
         if (timeline.currentFrame >= timeline.totalFrames) {
@@ -507,6 +1243,23 @@ async function init() {
         }
       }
       updateTimelineUI();
+    }
+    // CONTINUOUS EUPHORIA LIVE SANDBOX MODE (REAL-TIME INTERACTIVE REFLEXES)
+    else if (timeline.isLiveSandbox) {
+      playbackTimer += delta;
+      let stepsThisTick = 0;
+      while (playbackTimer >= frameInterval && timeline.isLiveSandbox && stepsThisTick < 4) {
+        playbackTimer -= frameInterval;
+        stepsThisTick++;
+        try {
+          timeline.stepLiveSandboxFrame(currentStepPhysicsFn);
+        } catch (err) {
+          console.error('[OpenDMS] Euphoria sandbox step error:', err);
+          timeline.isLiveSandbox = false;
+          syncEuphoriaUI();
+          break;
+        }
+      }
     }
     // PLAYING TIMELINE FRAMES (BAKED SIMULATION OR LIVE AUTHORING PREVIEW)
     else if (timeline.isPlaying) {
@@ -633,8 +1386,50 @@ function initCharacterMoveGizmo() {
       } else {
         setCharacterSpawnPosition(nx, ny, nz, true);
       }
+    } else if (currentTransformMode === 'rotate') {
+      const e = new THREE.Euler().setFromQuaternion(charGizmoAnchor.quaternion, 'YXZ');
+      const yaw = e.y;
+      charGizmoAnchor.rotation.set(0, yaw, 0);
+      setCharacterSpawnYaw(yaw, true);
     }
   });
+}
+
+function setCharacterSpawnYaw(yawRad, fromGizmo = false) {
+  let deg = Math.round(THREE.MathUtils.radToDeg(yawRad));
+  while (deg > 180) deg -= 360;
+  while (deg < -180) deg += 360;
+  const clampedRad = THREE.MathUtils.degToRad(deg);
+
+  const isActor2 = Boolean(timeline && timeline.activeActorId === 'actor-2' && actor2Active && actor2Character);
+  const targetChar = isActor2 ? actor2Character : character;
+  if (!targetChar) return;
+
+  targetChar.spawnYaw = clampedRad;
+  if (targetChar.balanceControlEnabled && typeof targetChar.resetToNaturalStance === 'function') {
+    targetChar.resetToNaturalStance();
+  } else if (typeof targetChar.resetToTPose === 'function') {
+    targetChar.resetToTPose();
+  }
+
+  if (!fromGizmo && charGizmoAnchor) {
+    charGizmoAnchor.rotation.set(0, clampedRad, 0);
+  }
+
+  const syaw = document.getElementById('char-yaw');
+  const vyaw = document.getElementById('char-yaw-val');
+  if (syaw) syaw.value = deg;
+  if (vyaw) vyaw.textContent = `${deg}°`;
+
+  if (!timeline.isBakingLive) {
+    timeline.invalidateSimulation();
+    timeline.seek(timeline.currentFrame);
+    const bridge = isActor2 ? actor2MixamoBridge : mixamoBridge;
+    if (bridge && bridge.isVisible) {
+      bridge.update();
+    }
+    updateSimulationStatusUI();
+  }
 }
 
 function setCharacterSpawnPosition(x, y, z, fromGizmo = false) {
@@ -705,7 +1500,6 @@ function initViewportBonePicking() {
     if (e.button !== 0) return;
     if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return;
     if (transformControls && transformControls.dragging) return;
-    if (poseTransformControls && poseTransformControls.dragging) return;
 
     const rect = renderer.domElement.getBoundingClientRect();
     mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -714,26 +1508,124 @@ function initViewportBonePicking() {
 
     const activeChar = (timeline.activeActorId === 'actor-2' && actor2Character) ? actor2Character : character;
 
-    // 1. Check if user clicked on any Prop in the 3D scene
-    if (!isPoseMode && propsManager && propsManager.props.length > 0) {
-      const propMeshes = propsManager.props.map(p => p.mesh).filter(Boolean);
-      const propIntersects = raycaster.intersectObjects(propMeshes, true);
-      if (propIntersects.length > 0) {
-        let hitObj = propIntersects[0].object;
-        while (hitObj && !hitObj.userData?.isProp && hitObj.parent) {
-          hitObj = hitObj.parent;
+    // 0. EUPHORIA CLICK-TO-HIT INTERACTIVE VIEWPORT TOOL (disabled while in Pose Mode)
+    if (euphoriaHitMode && !isPoseMode) {
+      let hitBoneName = null;
+      let hitActorId = timeline.activeActorId || 'actor-1';
+
+      // A. Try visible mannequin meshes first
+      const charMeshes = [];
+      for (const actor of timeline.getAllActors()) {
+        if (!actor.character || !actor.character.bodies) continue;
+        for (const [bName, b] of Object.entries(actor.character.bodies)) {
+          if (b && b.mesh && b.mesh.visible) {
+            b.mesh.userData._euphoriaActorId = actor.id;
+            b.mesh.userData._euphoriaBoneName = bName;
+            charMeshes.push(b.mesh);
+          }
         }
-        if (hitObj && hitObj.userData?.propId) {
-          selectProp(hitObj.userData.propId);
+      }
+      const hits = charMeshes.length > 0 ? raycaster.intersectObjects(charMeshes, true) : [];
+      if (hits.length > 0) {
+        let obj = hits[0].object;
+        while (obj && !obj.userData?._euphoriaBoneName && obj.parent) obj = obj.parent;
+        hitBoneName = obj?.userData?._euphoriaBoneName || null;
+        hitActorId = obj?.userData?._euphoriaActorId || hitActorId;
+      }
+
+      // B. Try Mixamo / Custom Skinned mesh if active
+      if (!hitBoneName && mixamoBridge && mixamoBridge.isVisible && mixamoBridge.skinnedMeshes?.length > 0) {
+        const skinHits = raycaster.intersectObjects(mixamoBridge.skinnedMeshes, true);
+        if (skinHits.length > 0) {
+          hitBoneName = getClosestCharacterBoneToWorldPoint(skinHits[0].point);
+          hitActorId = timeline.activeActorId || 'actor-1';
+        }
+      }
+
+      // C. Fallback: 3D ray-to-bone proximity so clicking ANY body part works reliably
+      if (!hitBoneName) {
+        hitBoneName = getClosestCharacterBoneToRay(raycaster.ray, 0.30);
+        hitActorId = timeline.activeActorId || 'actor-1';
+      }
+
+      if (hitBoneName) {
+        const hitActor = timeline.getActor(hitActorId);
+        const hitBody = hitActor?.character?.bodies?.[hitBoneName];
+        if (hitBody && hitBody.rigidBody) {
+          const hitPowerEl = document.getElementById('euphoria-hit-power');
+          const power = parseFloat(hitPowerEl?.value || '52') || 52;
+          const dir = raycaster.ray.direction.clone().normalize();
+          const imp = {
+            x: dir.x * power,
+            y: Math.max(dir.y * power, power * 0.08),
+            z: dir.z * power
+          };
+          if (hitActor?.character?.isKinematic && typeof hitActor.character.setDynamicMode === 'function') {
+            hitActor.character.setDynamicMode(true);
+          }
+          if (typeof hitBody.rigidBody.wakeUp === 'function') hitBody.rigidBody.wakeUp();
+          // Distribute total impulse cleanly across hit bone (58%) + Pelvis CoM (42%) for realistic whole-body stumble instead of snapping one limb
+          const pelvRb = hitActor?.character?.bodies?.['Pelvis']?.rigidBody;
+          if (pelvRb && hitBoneName !== 'Pelvis') {
+            hitBody.rigidBody.applyImpulse({ x: imp.x * 0.58, y: imp.y * 0.58, z: imp.z * 0.58 }, true);
+            if (typeof pelvRb.wakeUp === 'function') pelvRb.wakeUp();
+            pelvRb.applyImpulse({ x: imp.x * 0.42, y: imp.y * 0.15, z: imp.z * 0.42 }, true);
+          } else {
+            hitBody.rigidBody.applyImpulse(imp, true);
+          }
+          const brain = timeline.getEuphoriaBrain(hitActorId);
+          if (brain) {
+            brain.enabled = true;
+            brain.registerExternalHit(hitBoneName, imp, power, hitActor?.character || null);
+          }
+          updateEuphoriaHudFn();
           return;
         }
       }
     }
 
-    // 2. Direct raycast on character 3D meshes (Biomechanical Studio Mannequin)
+    // 1. Check if user clicked on any Prop in the 3D scene (including Fluid Volumes & their water surfaces)
+    if (!isPoseMode && propsManager && propsManager.props.length > 0) {
+      const propMeshes = [];
+      for (const p of propsManager.props) {
+        if (p.mesh && p.mesh.visible) propMeshes.push(p.mesh);
+        if (p.surfaceMesh && p.surfaceMesh.visible) propMeshes.push(p.surfaceMesh);
+      }
+      const propIntersects = raycaster.intersectObjects(propMeshes, true);
+      if (propIntersects.length > 0) {
+        const resolvePropHit = (obj) => {
+          let cur = obj;
+          while (cur && !cur.userData?.isProp && !cur.userData?.propId && cur.parent) {
+            cur = cur.parent;
+          }
+          const pid = cur?.userData?.propId;
+          return pid ? propsManager.getPropById(pid) : null;
+        };
+
+        // Prefer solid props if clicking a prop sitting inside a transparent fluid volume;
+        // otherwise select the first hit (including Fluid Volumes).
+        let pickedProp = null;
+        for (const hit of propIntersects) {
+          const pr = resolvePropHit(hit.object);
+          if (pr && pr.type !== 'fluid') {
+            pickedProp = pr;
+            break;
+          }
+          if (pr && !pickedProp) {
+            pickedProp = pr;
+          }
+        }
+        if (pickedProp) {
+          selectProp(pickedProp.id);
+          return;
+        }
+      }
+    }
+
+    // 2. Direct raycast on character 3D meshes (ONLY visible meshes so hidden mannequin meshes never block skinned bone picking)
     if (activeChar && activeChar.bodies) {
-      const charMeshes = Object.values(activeChar.bodies).map(b => b.mesh).filter(Boolean);
-      const charIntersects = raycaster.intersectObjects(charMeshes, true);
+      const charMeshes = Object.values(activeChar.bodies).map(b => b.mesh).filter(m => m && m.visible);
+      const charIntersects = charMeshes.length > 0 ? raycaster.intersectObjects(charMeshes, true) : [];
       if (charIntersects.length > 0) {
         for (const hit of charIntersects) {
           let curr = hit.object;
@@ -778,9 +1670,9 @@ function initViewportBonePicking() {
       }
     }
 
-    // 4. Proximity fallback: Distance from ray to 3D bone segments
+    // 4. Proximity fallback: Distance from ray to 3D bone segments (generous radius in Pose Mode for direct bone-location clicking)
     if (activeChar && activeChar.bodies) {
-      const bestBone = getClosestCharacterBoneToRay(raycaster.ray, 0.22);
+      const bestBone = getClosestCharacterBoneToRay(raycaster.ray, isPoseMode ? 0.35 : 0.22);
       if (bestBone) {
         if (isPoseMode) {
           selectPoseBone(bestBone);
@@ -796,6 +1688,18 @@ function initViewportBonePicking() {
       deselectBone();
       deselectProp();
     }
+  });
+
+  // Hover cursor feedback in Pose Mode so user sees when cursor is over a clickable bone
+  renderer.domElement.addEventListener('pointermove', (e) => {
+    if (!isPoseMode || euphoriaHitMode) return;
+    if (poseTransformControls && poseTransformControls.dragging) return;
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(mouse, camera);
+    const hoverBone = getClosestCharacterBoneToRay(raycaster.ray, 0.28);
+    renderer.domElement.style.cursor = hoverBone ? 'pointer' : '';
   });
 }
 
@@ -1971,6 +2875,10 @@ function updateTimelineUI() {
 }
 
 function startLiveSimulation(fromFrame = 0) {
+  if (timeline.isLiveSandbox) {
+    timeline.isLiveSandbox = false;
+    window._syncEuphoriaUI?.();
+  }
   if (fromFrame === 0) {
     timeline.resetSimulation();
   } else {
@@ -1983,6 +2891,10 @@ function startLiveSimulation(fromFrame = 0) {
 }
 
 function stopLiveSimulation() {
+  if (timeline.isLiveSandbox) {
+    timeline.isLiveSandbox = false;
+    window._syncEuphoriaUI?.();
+  }
   if (!timeline.isBakingLive) return;
   timeline.isBakingLive = false;
   const cachedCount = Array.isArray(timeline.simulationCache) ? timeline.simulationCache.length : 0;
@@ -1995,6 +2907,10 @@ function stopLiveSimulation() {
 }
 
 function scrubToFrame(frameIdx) {
+  if (timeline.isLiveSandbox) {
+    timeline.isLiveSandbox = false;
+    window._syncEuphoriaUI?.();
+  }
   if (timeline.isBakingLive) {
     stopLiveSimulation();
   }
@@ -2015,6 +2931,45 @@ function formatLayerBarLabel(layer) {
     badgeSummary = `${layer.targetBody || 'Spine'} (${Math.round(layer.magnitude ?? 65)}N @ ${Math.round(layer.yawDeg ?? 180)}°)`;
   } else if (layer.type === 'CONSTRAINT') {
     badgeSummary = `Pin: ${layer.targetBody || 'LeftHand'} [${layer.constraintType || 'lock'}]`;
+  } else if (layer.type === 'SEVER') {
+    const severJoints = [
+      'Neck_to_Head',
+      'LeftShoulder_to_LeftUpperArm',
+      'RightShoulder_to_RightUpperArm',
+      'LeftUpperArm_to_LeftForearm',
+      'RightUpperArm_to_RightForearm',
+      'LeftForearm_to_LeftHand',
+      'RightForearm_to_RightHand',
+      'Pelvis_to_LowerSpine',
+      'Pelvis_to_LeftThigh',
+      'Pelvis_to_RightThigh',
+      'LeftThigh_to_LeftCalf',
+      'RightThigh_to_RightCalf'
+    ];
+    const jOpts = severJoints.map(jn =>
+      `<option value="${jn}" ${(layer.targetJoint || 'LeftUpperArm_to_LeftForearm') === jn ? 'selected' : ''}>${jn.replace(/_to_/g, ' → ')}</option>`
+    ).join('');
+    specificControlsHTML = `
+      <div class="inspector-row" style="border: 1px solid rgba(239, 68, 68, 0.3); background: rgba(239, 68, 68, 0.08); border-radius: 6px; padding: 8px;">
+        <label style="color: #fca5a5;"><span>✂️ Target Joint to Sever</span></label>
+        <select class="inspector-select" id="insp-sever-joint" style="margin-top: 4px;">${jOpts}</select>
+        <div style="font-size: 10px; color: #94a3b8; margin-top: 5px;">Detaches this skeletal joint cleanly at Start Frame (or on Impact Trigger). Restores automatically on Re-Simulate.</div>
+      </div>
+    `;
+  } else if (layer.type === 'SIMULATION') {
+    const curMode = layer.simMode || 'full';
+    specificControlsHTML = `
+      <div class="inspector-row" style="border: 1px solid rgba(168, 85, 247, 0.35); background: rgba(168, 85, 247, 0.08); border-radius: 6px; padding: 8px;">
+        <label style="color: #d8b4fe;"><span>⚡ Endorphin Simulation Mode</span></label>
+        <select class="inspector-select" id="insp-sim-mode" style="margin-top: 4px;">
+          <option value="full" ${curMode === 'full' ? 'selected' : ''}>Full Simulation (Dynamic Physics)</option>
+          <option value="collision_momentum" ${curMode === 'collision_momentum' ? 'selected' : ''}>Collision With Momentum (Kinematic Driver)</option>
+          <option value="collision_only" ${curMode === 'collision_only' ? 'selected' : ''}>Collision Only (Kinematic Deflector)</option>
+          <option value="no_simulation" ${curMode === 'no_simulation' ? 'selected' : ''}>No Simulation (Ghost / Colliders Off)</option>
+        </select>
+        <div style="font-size: 10px; color: #94a3b8; margin-top: 5px;">Switches character physics mode during this event span (restores to Full Simulation automatically afterward).</div>
+      </div>
+    `;
   } else if (layer.type === 'ACTIVE_POSE') {
     badgeSummary = `Pose: ${layer.poseKey || 'crouch'} (${Math.round(layer.strength ?? 50)}%)`;
   } else if (layer.type === 'ANIMATION') {
@@ -3170,8 +4125,8 @@ function renderLayerInspector() {
     const activeClipObj = curClipId ? timeline.getCustomAnimation(curClipId) : null;
     const clipInfoBanner = activeClipObj ? `
       <div style="font-size: 9.5px; color: #7dd3fc; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 4px; padding: 5px 7px; line-height: 1.35;">
-        🎬 <strong>${activeClipObj.name}</strong> &bull; ${activeClipObj.duration.toFixed(2)}s (${activeClipObj.totalFrames}f @ 60fps)<br>
-        Mapped: <strong>${activeClipObj.mappedSegmentsCount}/15 segments</strong> &bull; Root Vel: <strong>${(activeClipObj.avgRootSpeed || 0).toFixed(2)} m/s</strong>
+        🎬 <strong>${activeClipObj.name}</strong> &bull; ${(activeClipObj.duration ?? ((activeClipObj.frames?.length || 0) / (activeClipObj.fps || 30))).toFixed(2)}s (${activeClipObj.totalFrames ?? activeClipObj.frames?.length ?? 0}f @ ${activeClipObj.fps ?? 60}fps)<br>
+        Mapped: <strong>${activeClipObj.mappedSegmentsCount ?? 15}/15 segments</strong> &bull; Root Vel: <strong>${(activeClipObj.avgRootSpeed || 0).toFixed(2)} m/s</strong>
       </div>
     ` : '';
 
@@ -3218,6 +4173,26 @@ function renderLayerInspector() {
         <label><span>Cadence / Playback Speed</span><span id="insp-spd-val" style="color: #34d399;">${speedVal}x</span></label>
         <input type="range" id="insp-speed" min="0.2" max="2.5" step="0.05" value="${layer.speed ?? 1.0}" style="width: 100%; accent-color: #34d399;">
       </div>
+      <div class="inspector-row" style="padding: 7px; background: rgba(14, 165, 233, 0.08); border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 6px; margin-bottom: 6px;">
+        <label style="color: #7dd3fc;"><span>⚡ Animation Simulation Mode</span></label>
+        <select class="inspector-select" id="insp-anim-sim-mode" style="margin-top: 3px;">
+          <option value="kinematic" ${(layer.animSimMode || 'kinematic') === 'kinematic' ? 'selected' : ''}>🎬 Kinematic (Exact Mocap until Hit / Override)</option>
+          <option value="active" ${layer.animSimMode === 'active' ? 'selected' : ''}>⚡ Active Animation (Full Physics + Muscle Tracking)</option>
+        </select>
+        <div style="margin-top: 6px;">
+          <label><span>Active Muscle Strength (τ max)</span><span id="insp-anim-mstr-val" style="color: #fbbf24;">${Math.round((layer.muscleStrength ?? 1.0) * 100)}%</span></label>
+          <input type="range" id="insp-anim-mstr" min="10" max="200" step="5" value="${Math.round((layer.muscleStrength ?? 1.0) * 100)}" style="width: 100%; accent-color: #f59e0b;">
+        </div>
+        <div style="margin-top: 4px;">
+          <label><span>Active Muscle Stiffness</span><span id="insp-anim-mstiff-val" style="color: #38bdf8;">${Math.round((layer.muscleStiffness ?? 1.0) * 100)}%</span></label>
+          <input type="range" id="insp-anim-mstiff" min="10" max="200" step="5" value="${Math.round((layer.muscleStiffness ?? 1.0) * 100)}" style="width: 100%; accent-color: #38bdf8;">
+        </div>
+        ${layer.clipId ? `
+        <button id="btn-anim-footlock" class="btn" style="width: 100%; justify-content: center; margin-top: 6px; font-size: 10.5px; padding: 5px; border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.12);">
+          <span>🦶 Apply Foot Lock &amp; Flat Ground (y = 0)</span>
+        </button>
+        ` : ''}
+      </div>
       <div class="inspector-row">
         <label><span>Facing Yaw Offset</span><span id="insp-anim-yaw-val" style="color: #c084fc;">${Math.round(layer.yawOffsetDeg ?? 0)}&deg;</span></label>
         <input type="range" id="insp-anim-yaw" min="-180" max="180" step="5" value="${layer.yawOffsetDeg ?? 0}" style="width: 100%; accent-color: #c084fc;">
@@ -3252,6 +4227,45 @@ function renderLayerInspector() {
           <label><span>Blend-Out Transition Window</span><span id="insp-anim-blendout-val" style="color: #c084fc;">${layer.blendOut ?? 0} frames</span></label>
           <input type="range" id="insp-anim-blendout" min="0" max="30" step="1" value="${layer.blendOut ?? 0}" style="width: 100%; accent-color: #c084fc;">
         </div>
+      </div>
+    `;
+  } else if (layer.type === 'SEVER') {
+    const severJoints = [
+      'Neck_to_Head',
+      'LeftShoulder_to_LeftUpperArm',
+      'RightShoulder_to_RightUpperArm',
+      'LeftUpperArm_to_LeftForearm',
+      'RightUpperArm_to_RightForearm',
+      'LeftForearm_to_LeftHand',
+      'RightForearm_to_RightHand',
+      'Pelvis_to_LowerSpine',
+      'Pelvis_to_LeftThigh',
+      'Pelvis_to_RightThigh',
+      'LeftThigh_to_LeftCalf',
+      'RightThigh_to_RightCalf'
+    ];
+    const jOpts = severJoints.map(jn =>
+      `<option value="${jn}" ${(layer.targetJoint || 'LeftUpperArm_to_LeftForearm') === jn ? 'selected' : ''}>${jn.replace(/_to_/g, ' → ')}</option>`
+    ).join('');
+    specificControlsHTML = `
+      <div class="inspector-row" style="border: 1px solid rgba(239, 68, 68, 0.3); background: rgba(239, 68, 68, 0.08); border-radius: 6px; padding: 8px;">
+        <label style="color: #fca5a5;"><span>✂️ Target Joint to Sever</span></label>
+        <select class="inspector-select" id="insp-sever-joint" style="margin-top: 4px;">${jOpts}</select>
+        <div style="font-size: 10px; color: #94a3b8; margin-top: 5px;">Detaches this skeletal joint cleanly at Start Frame (or on Impact Trigger). Restores automatically on Re-Simulate.</div>
+      </div>
+    `;
+  } else if (layer.type === 'SIMULATION') {
+    const curMode = layer.simMode || 'full';
+    specificControlsHTML = `
+      <div class="inspector-row" style="border: 1px solid rgba(168, 85, 247, 0.35); background: rgba(168, 85, 247, 0.08); border-radius: 6px; padding: 8px;">
+        <label style="color: #d8b4fe;"><span>⚡ Endorphin Simulation Mode</span></label>
+        <select class="inspector-select" id="insp-sim-mode" style="margin-top: 4px;">
+          <option value="full" ${curMode === 'full' ? 'selected' : ''}>Full Simulation (Dynamic Physics)</option>
+          <option value="collision_momentum" ${curMode === 'collision_momentum' ? 'selected' : ''}>Collision With Momentum (Kinematic Driver)</option>
+          <option value="collision_only" ${curMode === 'collision_only' ? 'selected' : ''}>Collision Only (Kinematic Deflector)</option>
+          <option value="no_simulation" ${curMode === 'no_simulation' ? 'selected' : ''}>No Simulation (Ghost / Colliders Off)</option>
+        </select>
+        <div style="font-size: 10px; color: #94a3b8; margin-top: 5px;">Switches character physics mode during this event span (restores to Full Simulation automatically afterward).</div>
       </div>
     `;
   } else if (layer.type === 'ACTIVE_POSE') {
@@ -3416,6 +4430,10 @@ function renderLayerInspector() {
       <div class="inspector-row">
         <label><span>Behavior Strength / Intensity</span><span id="insp-int-val" style="color: #38bdf8;">${intensityPct}%</span></label>
         <input type="range" id="insp-intensity" min="10" max="200" step="5" value="${intensityPct}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+      <div class="inspector-row">
+        <label><span>Muscle Strength (τ max)</span><span id="insp-mstr-val" style="color: #fbbf24;">${Math.round((layer.muscleStrength ?? 1.0) * 100)}%</span></label>
+        <input type="range" id="insp-muscle-strength" min="10" max="200" step="5" value="${Math.round((layer.muscleStrength ?? 1.0) * 100)}" style="width: 100%; accent-color: #f59e0b;">
       </div>
       <div class="inspector-row">
         <label><span>Reflex / Cycle Speed</span><span id="insp-spd-val" style="color: #34d399;">${speedVal}x</span></label>
@@ -3834,6 +4852,56 @@ function renderLayerInspector() {
     });
   }
 
+  const selAnimSimMode = document.getElementById('insp-anim-sim-mode');
+  if (selAnimSimMode) {
+    selAnimSimMode.addEventListener('change', (e) => {
+      layer.animSimMode = e.target.value;
+      timeline.invalidateSimulation();
+      renderTimelineLayers();
+      updateSimulationStatusUI();
+    });
+  }
+
+  const inpAnimMStr = document.getElementById('insp-anim-mstr');
+  if (inpAnimMStr) {
+    inpAnimMStr.addEventListener('input', (e) => {
+      const val = parseFloat(e.target.value) || 100;
+      layer.muscleStrength = val / 100.0;
+      const el = document.getElementById('insp-anim-mstr-val');
+      if (el) el.textContent = `${Math.round(val)}%`;
+      timeline.invalidateSimulation();
+      updateSimulationStatusUI();
+    });
+  }
+
+  const inpAnimMStiff = document.getElementById('insp-anim-mstiff');
+  if (inpAnimMStiff) {
+    inpAnimMStiff.addEventListener('input', (e) => {
+      const val = parseFloat(e.target.value) || 100;
+      layer.muscleStiffness = val / 100.0;
+      const el = document.getElementById('insp-anim-mstiff-val');
+      if (el) el.textContent = `${Math.round(val)}%`;
+      timeline.invalidateSimulation();
+      updateSimulationStatusUI();
+    });
+  }
+
+  document.getElementById('btn-anim-footlock')?.addEventListener('click', () => {
+    if (!layer.clipId) return;
+    const clipObj = timeline.getCustomAnimation(layer.clipId);
+    if (!clipObj || !Array.isArray(clipObj.frames)) return;
+    historyManager.pushState('Apply Foot Lock & Flat Ground');
+    clipObj.frames = VideoToPhysicsExtractor.applyFootLockAndFlatGround(clipObj.frames, {
+      flatGround: true,
+      footLock: true,
+      fps: clipObj.fps || 30
+    });
+    timeline.invalidateSimulation();
+    timeline.seek(timeline.currentFrame);
+    updateSimulationStatusUI();
+    showNotification(`Applied Flat Ground & Anti-Foot-Skate to "${clipObj.name}"!`, 'success');
+  });
+
   const inpTakeoverStiff = document.getElementById('insp-anim-takeoverstiff');
   if (inpTakeoverStiff) {
     inpTakeoverStiff.addEventListener('input', (e) => {
@@ -3855,6 +4923,39 @@ function renderLayerInspector() {
       if (el) el.textContent = `${val} frames`;
       timeline.invalidateSimulation();
       renderTimelineLayers();
+      updateSimulationStatusUI();
+    });
+  }
+
+  const selSimMode = document.getElementById('insp-sim-mode');
+  if (selSimMode) {
+    selSimMode.addEventListener('change', (e) => {
+      layer.simMode = e.target.value;
+      timeline.invalidateSimulation();
+      renderTimelineLayers();
+      updateSimulationStatusUI();
+    });
+  }
+
+  const selSeverJoint = document.getElementById('insp-sever-joint');
+  if (selSeverJoint) {
+    selSeverJoint.addEventListener('change', (e) => {
+      layer.targetJoint = e.target.value;
+      timeline.invalidateSimulation();
+      renderTimelineLayers();
+      updateSimulationStatusUI();
+    });
+  }
+
+  // Behavior Muscle Strength (τ_max) Binding
+  const inpMuscleStr = document.getElementById('insp-muscle-strength');
+  if (inpMuscleStr) {
+    inpMuscleStr.addEventListener('input', (e) => {
+      const val = parseFloat(e.target.value) || 100;
+      layer.muscleStrength = val / 100.0;
+      const el = document.getElementById('insp-mstr-val');
+      if (el) el.textContent = `${Math.round(val)}%`;
+      timeline.invalidateSimulation();
       updateSimulationStatusUI();
     });
   }
@@ -4447,7 +5548,15 @@ function renderPropInspector() {
   const scale = prop.mesh ? prop.mesh.scale : { x: 1, y: 1, z: 1 };
   const avgScale = (scale.x + scale.y + scale.z) / 3;
 
+  const isFluid = prop.type === 'fluid';
+  const fluidPresetOptions = isFluid
+    ? Object.entries(FLUID_PRESETS).map(([k, p]) =>
+        `<option value="${k}" ${(prop.preset || 'water') === k ? 'selected' : ''}>${p.label}</option>`
+      ).join('')
+    : '';
+
   contentEl.innerHTML = `
+    ${!isFluid ? `
     <!-- SIMULATION TOGGLE SWITCH -->
     <div class="inspector-row">
       <label><span>Physics Simulation</span></label>
@@ -4466,6 +5575,129 @@ function renderPropInspector() {
         }
       </div>
     </div>
+    ` : `
+    <!-- ENDORPHIN 2.7 FLUID BEHAVIOUR CONTROLS -->
+    <div class="inspector-row" style="border: 1px solid rgba(56, 189, 248, 0.25); background: rgba(2, 132, 199, 0.08); border-radius: 6px; padding: 8px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+        <label style="margin: 0; color: #7dd3fc;"><span>🌊 Fluid Physics (Endorphin 2.7)</span></label>
+        <label style="display: flex; align-items: center; gap: 4px; font-size: 10px; color: #94a3b8; margin: 0; cursor: pointer;">
+          <input type="checkbox" id="fluid-visible" ${prop.visible !== false ? 'checked' : ''}> Visible
+        </label>
+      </div>
+
+      <div style="margin-bottom: 8px;">
+        <div style="font-size: 10px; color: #94a3b8; margin-bottom: 3px;">Fluid Preset</div>
+        <select id="fluid-preset" style="width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 6px; font-size: 11px;">
+          ${fluidPresetOptions}
+        </select>
+      </div>
+
+      <div style="margin-top: 4px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8; margin-bottom: 2px;">
+          <span>Fluid Density</span><span id="fluid-density-val" style="color: #38bdf8; font-weight: 600;">${(prop.density ?? 1000).toFixed(1)} kg/m³</span>
+        </div>
+        <input type="range" id="fluid-density" min="1" max="3000" step="1" value="${prop.density ?? 1000}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+
+      <div style="margin-top: 6px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8; margin-bottom: 2px;">
+          <span>Drag (Constant)</span><span id="fluid-drag-val" style="color: #38bdf8; font-weight: 600;">${(prop.drag ?? 200).toFixed(0)}</span>
+        </div>
+        <input type="range" id="fluid-drag" min="0" max="1500" step="5" value="${prop.drag ?? 200}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+
+      <div style="margin-top: 6px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8; margin-bottom: 2px;">
+          <span>Turbulent Drag (Speed)</span><span id="fluid-turb-drag-val" style="color: #38bdf8; font-weight: 600;">${(prop.turbulentDrag ?? 200).toFixed(0)}</span>
+        </div>
+        <input type="range" id="fluid-turb-drag" min="0" max="1500" step="5" value="${prop.turbulentDrag ?? 200}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+
+      <div style="margin-top: 6px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8; margin-bottom: 2px;">
+          <span>Angular Drag</span><span id="fluid-ang-drag-val" style="color: #38bdf8; font-weight: 600;">${(prop.angularDrag ?? 50).toFixed(0)}</span>
+        </div>
+        <input type="range" id="fluid-ang-drag" min="0" max="400" step="1" value="${prop.angularDrag ?? 50}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+
+      <div style="margin-top: 6px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8; margin-bottom: 2px;">
+          <span>Transparency</span><span id="fluid-transp-val" style="color: #38bdf8; font-weight: 600;">${(prop.transparency ?? 0.35).toFixed(2)}</span>
+        </div>
+        <input type="range" id="fluid-transp" min="0" max="1" step="0.02" value="${prop.transparency ?? 0.35}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+    </div>
+
+    <!-- STREAM CURRENT (ENDORPHIN 2.7) -->
+    <div class="inspector-row" style="border: 1px solid rgba(56, 189, 248, 0.18); border-radius: 6px; padding: 8px;">
+      <label style="display: flex; align-items: center; justify-content: space-between; cursor: pointer; margin: 0;">
+        <span style="color: #7dd3fc;">💧 Stream Current</span>
+        <input type="checkbox" id="fluid-stream-on" ${prop.stream ? 'checked' : ''}>
+      </label>
+      <div id="fluid-stream-controls" style="margin-top: 6px; ${prop.stream ? '' : 'opacity: 0.45; pointer-events: none;'}">
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px;">
+          <div>
+            <div style="font-size: 9.5px; color: #f87171;">X: <span id="fluid-stream-x-val">${(prop.streamVelocity?.x ?? 0).toFixed(1)}</span></div>
+            <input type="range" id="fluid-stream-x" min="-10" max="10" step="0.1" value="${prop.streamVelocity?.x ?? 0}" style="width: 100%; accent-color: #ef4444;">
+          </div>
+          <div>
+            <div style="font-size: 9.5px; color: #4ade80;">Y: <span id="fluid-stream-y-val">${(prop.streamVelocity?.y ?? 0).toFixed(1)}</span></div>
+            <input type="range" id="fluid-stream-y" min="-10" max="10" step="0.1" value="${prop.streamVelocity?.y ?? 0}" style="width: 100%; accent-color: #22c55e;">
+          </div>
+          <div>
+            <div style="font-size: 9.5px; color: #60a5fa;">Z: <span id="fluid-stream-z-val">${(prop.streamVelocity?.z ?? 0).toFixed(1)}</span></div>
+            <input type="range" id="fluid-stream-z" min="-10" max="10" step="0.1" value="${prop.streamVelocity?.z ?? 0}" style="width: 100%; accent-color: #3b82f6;">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- WAVING OSCILLATION (ENDORPHIN 2.7) -->
+    <div class="inspector-row" style="border: 1px solid rgba(239, 68, 68, 0.22); border-radius: 6px; padding: 8px;">
+      <label style="display: flex; align-items: center; justify-content: space-between; cursor: pointer; margin: 0;">
+        <span style="color: #fca5a5;">〰️ Waving Oscillation</span>
+        <input type="checkbox" id="fluid-waving-on" ${prop.waving ? 'checked' : ''}>
+      </label>
+      <div id="fluid-waving-controls" style="margin-top: 6px; ${prop.waving ? '' : 'opacity: 0.45; pointer-events: none;'}">
+        <label style="display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: #94a3b8; cursor: pointer; margin-bottom: 6px;">
+          <span>Cube Motion On Stream</span>
+          <input type="checkbox" id="fluid-cube-motion" ${prop.cubeMotionOnStream ? 'checked' : ''}>
+        </label>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; margin-bottom: 6px;">
+          <div>
+            <div style="font-size: 9.5px; color: #f87171;">Dir X: <span id="fluid-wave-x-val">${(prop.wavingDir?.x ?? 0).toFixed(1)}</span></div>
+            <input type="range" id="fluid-wave-x" min="-1" max="1" step="0.1" value="${prop.wavingDir?.x ?? 0}" style="width: 100%; accent-color: #ef4444;">
+          </div>
+          <div>
+            <div style="font-size: 9.5px; color: #4ade80;">Dir Y: <span id="fluid-wave-y-val">${(prop.wavingDir?.y ?? 1).toFixed(1)}</span></div>
+            <input type="range" id="fluid-wave-y" min="-1" max="1" step="0.1" value="${prop.wavingDir?.y ?? 1}" style="width: 100%; accent-color: #22c55e;">
+          </div>
+          <div>
+            <div style="font-size: 9.5px; color: #60a5fa;">Dir Z: <span id="fluid-wave-z-val">${(prop.wavingDir?.z ?? 0).toFixed(1)}</span></div>
+            <input type="range" id="fluid-wave-z" min="-1" max="1" step="0.1" value="${prop.wavingDir?.z ?? 0}" style="width: 100%; accent-color: #3b82f6;">
+          </div>
+        </div>
+        <div>
+          <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8;">
+            <span>Wave Frequency</span><span id="fluid-wave-freq-val" style="color: #fca5a5; font-weight: 600;">${(prop.waveFrequency ?? 0.5).toFixed(2)} Hz</span>
+          </div>
+          <input type="range" id="fluid-wave-freq" min="0.05" max="3.0" step="0.05" value="${prop.waveFrequency ?? 0.5}" style="width: 100%; accent-color: #ef4444;">
+        </div>
+        <div style="margin-top: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8;">
+            <span>Wave Amplitude</span><span id="fluid-wave-amp-val" style="color: #fca5a5; font-weight: 600;">${(prop.waveAmplitude ?? 0.2).toFixed(2)} m</span>
+          </div>
+          <input type="range" id="fluid-wave-amp" min="0.0" max="1.5" step="0.02" value="${prop.waveAmplitude ?? 0.2}" style="width: 100%; accent-color: #ef4444;">
+        </div>
+        <div style="margin-top: 4px;">
+          <div style="display: flex; justify-content: space-between; font-size: 10px; color: #94a3b8;">
+            <span>Wave Initial Offset</span><span id="fluid-wave-off-val" style="color: #fca5a5; font-weight: 600;">${(prop.waveInitialOffset ?? 0.5).toFixed(2)}</span>
+          </div>
+          <input type="range" id="fluid-wave-off" min="0.0" max="1.0" step="0.02" value="${prop.waveInitialOffset ?? 0.5}" style="width: 100%; accent-color: #ef4444;">
+        </div>
+      </div>
+    </div>
+    `}
 
     <!-- TRANSFORM POSITION CONTROLS (W) -->
     <div class="inspector-row">
@@ -4555,6 +5787,18 @@ function renderPropInspector() {
       </div>
     </div>
 
+    <!-- CONTACT MATERIAL (ENDORPHIN 2.7 8-MATERIAL MATRIX) -->
+    ${prop.type !== 'fluid' ? `
+      <div class="inspector-row">
+        <label style="font-size: 10px; color: #94a3b8;"><span>Contact Material (Endorphin 2.7)</span></label>
+        <select class="inspector-select" id="prop-material-select" style="margin-top: 3px;">
+          ${Object.entries(ENDORPHIN_MATERIALS).map(([k, m]) =>
+            `<option value="${k}" ${(prop.contactMaterial || 'Default') === k ? 'selected' : ''}>${m.label}</option>`
+          ).join('')}
+        </select>
+      </div>
+    ` : ''}
+
     <!-- MASS PROPERTY (DYNAMIC ONLY) -->
     ${isSimulated && prop.type !== 'fluid' ? `
       <div class="inspector-row">
@@ -4562,6 +5806,14 @@ function renderPropInspector() {
           <span>Physical Mass</span><span id="prop-mass-val" style="color: #38bdf8; font-weight: 600;">${(prop.mass || 20).toFixed(1)} kg</span>
         </div>
         <input type="range" id="prop-mass-slider" min="1" max="150" step="1" value="${prop.mass || 20}" style="width: 100%; accent-color: #38bdf8;">
+      </div>
+    ` : ''}
+    ${prop.isDestructible ? `
+      <div class="inspector-row" style="border: 1px solid rgba(125, 211, 252, 0.28); border-radius: 6px; padding: 7px;">
+        <div style="display: flex; justify-content: space-between; font-size: 10px; color: #bae6fd; margin-bottom: 2px;">
+          <span>💥 Shatter Impact Speed</span><span id="prop-break-val" style="font-weight: 700;">${(prop.breakThreshold ?? 2.2).toFixed(1)} m/s</span>
+        </div>
+        <input type="range" id="prop-break-slider" min="0.5" max="10.0" step="0.1" value="${prop.breakThreshold ?? 2.2}" style="width: 100%; accent-color: #38bdf8;">
       </div>
     ` : ''}
 
@@ -4677,6 +5929,96 @@ function renderPropInspector() {
     updateSimulationStatusUI();
   });
 
+  // Wire Endorphin 2.7 Fluid Controls
+  if (isFluid) {
+    const refreshFluid = () => {
+      propsManager.updateFluidVisuals(prop, 0);
+      if (!timeline.isBakingLive) {
+        timeline.invalidateSimulation();
+        updateSimulationStatusUI();
+      }
+    };
+
+    document.getElementById('fluid-preset')?.addEventListener('change', (e) => {
+      propsManager.applyFluidPreset(prop.id, e.target.value);
+      timeline.invalidateSimulation();
+      updateSimulationStatusUI();
+      renderPropInspector();
+    });
+
+    document.getElementById('fluid-visible')?.addEventListener('change', (e) => {
+      prop.visible = e.target.checked;
+      propsManager.updateFluidVisuals(prop, 0);
+    });
+
+    const wireFluidNum = (id, valId, propKey, fmt) => {
+      document.getElementById(id)?.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value);
+        if (!Number.isFinite(v)) return;
+        prop[propKey] = v;
+        const el = document.getElementById(valId);
+        if (el) el.textContent = fmt(v);
+        refreshFluid();
+      });
+    };
+
+    wireFluidNum('fluid-density', 'fluid-density-val', 'density', v => `${v.toFixed(1)} kg/m³`);
+    wireFluidNum('fluid-drag', 'fluid-drag-val', 'drag', v => `${v.toFixed(0)}`);
+    wireFluidNum('fluid-turb-drag', 'fluid-turb-drag-val', 'turbulentDrag', v => `${v.toFixed(0)}`);
+    wireFluidNum('fluid-ang-drag', 'fluid-ang-drag-val', 'angularDrag', v => `${v.toFixed(0)}`);
+    wireFluidNum('fluid-transp', 'fluid-transp-val', 'transparency', v => v.toFixed(2));
+    wireFluidNum('fluid-wave-freq', 'fluid-wave-freq-val', 'waveFrequency', v => `${v.toFixed(2)} Hz`);
+    wireFluidNum('fluid-wave-amp', 'fluid-wave-amp-val', 'waveAmplitude', v => `${v.toFixed(2)} m`);
+    wireFluidNum('fluid-wave-off', 'fluid-wave-off-val', 'waveInitialOffset', v => v.toFixed(2));
+
+    document.getElementById('fluid-stream-on')?.addEventListener('change', (e) => {
+      prop.stream = e.target.checked;
+      const box = document.getElementById('fluid-stream-controls');
+      if (box) {
+        box.style.opacity = prop.stream ? '1' : '0.45';
+        box.style.pointerEvents = prop.stream ? 'auto' : 'none';
+      }
+      refreshFluid();
+    });
+
+    ['x', 'y', 'z'].forEach(axis => {
+      document.getElementById(`fluid-stream-${axis}`)?.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value) || 0;
+        if (!prop.streamVelocity) prop.streamVelocity = { x: 0, y: 0, z: 0 };
+        prop.streamVelocity[axis] = v;
+        const el = document.getElementById(`fluid-stream-${axis}-val`);
+        if (el) el.textContent = v.toFixed(1);
+        refreshFluid();
+      });
+    });
+
+    document.getElementById('fluid-waving-on')?.addEventListener('change', (e) => {
+      prop.waving = e.target.checked;
+      const box = document.getElementById('fluid-waving-controls');
+      if (box) {
+        box.style.opacity = prop.waving ? '1' : '0.45';
+        box.style.pointerEvents = prop.waving ? 'auto' : 'none';
+      }
+      refreshFluid();
+    });
+
+    document.getElementById('fluid-cube-motion')?.addEventListener('change', (e) => {
+      prop.cubeMotionOnStream = e.target.checked;
+      refreshFluid();
+    });
+
+    ['x', 'y', 'z'].forEach(axis => {
+      document.getElementById(`fluid-wave-${axis}`)?.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value) || 0;
+        if (!prop.wavingDir) prop.wavingDir = { x: 0, y: 1, z: 0 };
+        prop.wavingDir[axis] = v;
+        const el = document.getElementById(`fluid-wave-${axis}-val`);
+        if (el) el.textContent = v.toFixed(1);
+        refreshFluid();
+      });
+    });
+  }
+
   // Wire Mass slider
   const massSlider = document.getElementById('prop-mass-slider');
   if (massSlider) {
@@ -4688,6 +6030,26 @@ function renderPropInspector() {
       }
       const valEl = document.getElementById('prop-mass-val');
       if (valEl) valEl.textContent = `${val.toFixed(1)} kg`;
+      timeline.invalidateSimulation();
+      updateSimulationStatusUI();
+    });
+  }
+
+  // Wire Contact Material selector
+  document.getElementById('prop-material-select')?.addEventListener('change', (e) => {
+    propsManager.setPropMaterial(prop.id, e.target.value);
+    timeline.invalidateSimulation();
+    updateSimulationStatusUI();
+  });
+
+  // Wire Destructible Break Threshold slider
+  const breakSlider = document.getElementById('prop-break-slider');
+  if (breakSlider) {
+    breakSlider.addEventListener('input', (e) => {
+      const val = parseFloat(e.target.value) || 2.2;
+      prop.breakThreshold = val;
+      const el = document.getElementById('prop-break-val');
+      if (el) el.textContent = `${val.toFixed(1)} m/s`;
       timeline.invalidateSimulation();
       updateSimulationStatusUI();
     });
@@ -6322,8 +7684,21 @@ function setupUI() {
     }
   });
 
+  const charYawSlider = document.getElementById('char-yaw');
+  if (charYawSlider) {
+    charYawSlider.addEventListener('input', (e) => {
+      const deg = parseFloat(e.target.value) || 0;
+      setCharacterSpawnYaw(THREE.MathUtils.degToRad(deg), false);
+    });
+  }
+
   // --- UNIFIED PLAY & RUN SIMULATION BUTTON ---
   btnPlay.addEventListener('click', () => {
+    // 0. If Euphoria Live Sandbox is running, exit sandbox cleanly so Timeline Simulate / Play runs
+    if (timeline.isLiveSandbox) {
+      timeline.isLiveSandbox = false;
+      window._syncEuphoriaUI?.();
+    }
     // 1. If currently simulating, stop/pause simulation early at current frame
     if (timeline.isBakingLive) {
       stopLiveSimulation();
@@ -7144,6 +8519,68 @@ function setupUI() {
   document.getElementById('menu-prop-projectile')?.addEventListener('click', triggerLaunchProjectile);
   document.getElementById('btn-prop-fluid')?.addEventListener('click', triggerSpawnFluid);
   document.getElementById('menu-prop-fluid')?.addEventListener('click', triggerSpawnFluid);
+
+  document.getElementById('btn-prop-glass')?.addEventListener('click', () => {
+    if (!propsManager) return;
+    historyManager.pushState('Spawn Glass Wall');
+    const pos = getPropSpawnPosition(1.1, 1.4);
+    const p = propsManager.spawnDestructibleProp('glass', pos);
+    if (p) selectProp(p.id);
+    timeline.invalidateSimulation();
+    updateSimulationStatusUI();
+    showNotification('Spawned Shattering Glass Wall (breaks on impact)', 'success');
+  });
+
+  document.getElementById('btn-prop-wood')?.addEventListener('click', () => {
+    if (!propsManager) return;
+    historyManager.pushState('Spawn Breakable Wood');
+    const pos = getPropSpawnPosition(0.4, 1.3);
+    const p = propsManager.spawnDestructibleProp('wood', pos);
+    if (p) selectProp(p.id);
+    timeline.invalidateSimulation();
+    updateSimulationStatusUI();
+    showNotification('Spawned Breakable Wood Crate (splinters on impact)', 'success');
+  });
+
+  document.getElementById('btn-add-sever')?.addEventListener('click', () => {
+    if (!timeline) return;
+    const targetActor = timeline.activeActorId || 'actor-1';
+    historyManager.pushState('Add Joint Sever Event');
+    timeline.addLayer({
+      name: '✂️ Sever Joint',
+      type: 'SEVER',
+      actorId: targetActor,
+      startFrame: Math.max(10, timeline.currentFrame || 30),
+      endFrame: Math.min(timeline.totalFrames, Math.max(10, timeline.currentFrame || 30) + 15),
+      targetJoint: 'LeftUpperArm_to_LeftForearm',
+      color: '#ef4444'
+    });
+    timeline.invalidateSimulation();
+    renderTimelineLayers();
+    renderLayerInspector();
+    updateSimulationStatusUI();
+    showNotification('Added Endorphin SEVER Event — choose target joint in Inspector', 'success');
+  });
+
+  document.getElementById('btn-add-sim-mode')?.addEventListener('click', () => {
+    if (!timeline) return;
+    const targetActor = timeline.activeActorId || 'actor-1';
+    historyManager.pushState('Add Simulation Mode Event');
+    timeline.addLayer({
+      name: '⚡ Sim Mode Event',
+      type: 'SIMULATION',
+      actorId: targetActor,
+      startFrame: Math.max(0, timeline.currentFrame || 0),
+      endFrame: Math.min(timeline.totalFrames, Math.max(0, timeline.currentFrame || 0) + 60),
+      simMode: 'collision_momentum',
+      color: '#a855f7'
+    });
+    timeline.invalidateSimulation();
+    renderTimelineLayers();
+    renderLayerInspector();
+    updateSimulationStatusUI();
+    showNotification('Added Endorphin SIMULATION Mode Event — pick mode in Inspector', 'success');
+  });
   document.getElementById('btn-clear-props')?.addEventListener('click', triggerClearProps);
   document.getElementById('menu-clear-props')?.addEventListener('click', triggerClearProps);
   document.getElementById('menu-env-clear-props')?.addEventListener('click', triggerClearProps);
@@ -10246,10 +11683,13 @@ function focusCameraOnSelection() {
 // --- GLOBAL KEYBOARD SHORTCUTS (ENDPHIN / DCC INDUSTRY STANDARD) ---
 function initKeyboardShortcuts() {
   window.addEventListener('keydown', (e) => {
-    // 1. Guard against active text inputs, search fields, textareas, selects
+    // 1. Guard only against actual text-entry fields (NOT checkboxes, sliders, or buttons so shortcuts keep working after toggling Euphoria!)
     const activeEl = document.activeElement;
     const activeTag = activeEl ? activeEl.tagName.toLowerCase() : '';
-    if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select' || activeEl?.isContentEditable) {
+    const inputType = activeTag === 'input' ? (activeEl.type || 'text').toLowerCase() : '';
+    const isTextEntry = activeTag === 'textarea' || activeEl?.isContentEditable ||
+      (activeTag === 'input' && ['text', 'search', 'number', 'email', 'password', 'url', 'tel'].includes(inputType));
+    if (isTextEntry) {
       if (e.key === 'Escape') {
         activeEl.blur();
       }

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SKELETON_TREE, NATURAL_STANCE_ROTATIONS } from '../core/character.js';
+import { EuphoriaBrain } from './euphoriaBrain.js';
 
 export class TimelineEngine {
   constructor(character, dmsEngine) {
@@ -12,6 +13,10 @@ export class TimelineEngine {
     this.isSimulated = false;
     this.isPlaying = false;
     this.isBakingLive = false;
+    this.isLiveSandbox = false;
+    this.isRecordingTake = false;
+    this.recordedTakeFrames = [];
+    this._takeBasePelvis = null;
     this.simulationCache = [];
 
     // Multi-Actor Architecture (Actor 1 Hero, Actor 2 Opponent)
@@ -54,6 +59,7 @@ export class TimelineEngine {
       name: actorData.name || (actorId === 'actor-1' ? 'Actor 1 (Hero)' : 'Actor 2 (Opponent)'),
       character: actorData.character,
       dmsEngine: actorData.dmsEngine,
+      euphoriaBrain: actorData.euphoriaBrain || new EuphoriaBrain(),
       mixamoBridge: actorData.mixamoBridge || (actorId === 'actor-1' ? this.characterBridge : null),
       hadKinematicAnimLastFrame: false,
       prevPositions: {},
@@ -106,6 +112,141 @@ export class TimelineEngine {
     }
   }
 
+  getEuphoriaBrain(actorId = this.activeActorId) {
+    const actor = this.getActor(actorId);
+    if (!actor) return null;
+    if (!actor.euphoriaBrain) actor.euphoriaBrain = new EuphoriaBrain();
+    return actor.euphoriaBrain;
+  }
+
+  resetAllEuphoriaBrains() {
+    for (const actor of this.getAllActors()) {
+      actor.euphoriaBrain?.reset();
+    }
+  }
+
+  startTakeRecording() {
+    this.recordedTakeFrames = [];
+    this._takeBasePelvis = null;
+    this.isRecordingTake = true;
+  }
+
+  stopAndBakeTakeRecording(clipName = null) {
+    this.isRecordingTake = false;
+    if (!this.recordedTakeFrames || this.recordedTakeFrames.length < 2) return null;
+    const clip = {
+      id: `reflex_take_${Date.now()}`,
+      name: clipName || `Reflex Take (${(this.recordedTakeFrames.length / this.fps).toFixed(1)}s)`,
+      fps: this.fps,
+      totalFrames: this.recordedTakeFrames.length,
+      duration: this.recordedTakeFrames.length / this.fps,
+      mappedSegmentsCount: 15,
+      frames: this.recordedTakeFrames.slice(),
+      avgRootSpeed: 0.0
+    };
+    this.registerCustomAnimation(clip);
+    this.recordedTakeFrames = [];
+    this._takeBasePelvis = null;
+    return clip;
+  }
+
+  stepLiveSandboxFrame(stepPhysicsFn) {
+    const dt = 1 / this.fps;
+    const substeps = this.substeps || 2;
+    const subDt = dt / substeps;
+    const actorList = Object.values(this.actors);
+    const actorsToStep = actorList.length > 0 ? actorList : [{
+      id: 'actor-1',
+      character: this.character,
+      dmsEngine: this.dmsEngine,
+      euphoriaBrain: this.getEuphoriaBrain('actor-1')
+    }];
+
+    this._sandboxTime = (this._sandboxTime || 0) + dt;
+
+    for (let s = 0; s < substeps; s++) {
+      const simTime = this._sandboxTime + (s / substeps) * dt;
+      if (this.propsManager) {
+        if (typeof this.propsManager.updateFluids === 'function') this.propsManager.updateFluids(simTime);
+        if (typeof this.propsManager.applyFluidForcesToProps === 'function') this.propsManager.applyFluidForcesToProps(subDt, simTime);
+        if (typeof this.propsManager.checkDestructibleImpacts === 'function') this.propsManager.checkDestructibleImpacts(actorsToStep);
+        if (typeof this.propsManager.applyAdhesiveContacts === 'function') this.propsManager.applyAdhesiveContacts(actorsToStep, subDt);
+      }
+
+      for (const actor of actorsToStep) {
+        const char = actor.character;
+        const dms = actor.dmsEngine;
+        const brain = actor.euphoriaBrain || this.getEuphoriaBrain(actor.id);
+        if (!char || !dms) continue;
+
+        if (char.isKinematic) {
+          if (typeof char.setDynamicMode === 'function') char.setDynamicMode(true);
+          else if (typeof char.setKinematic === 'function') char.setKinematic(false);
+        }
+        for (const k of Object.keys(dms.behaviorWeights)) dms.behaviorWeights[k] = 0;
+        if (dms.activeBehaviors) {
+          for (const k of Object.keys(dms.activeBehaviors)) dms.activeBehaviors[k] = false;
+        }
+
+        if (brain && brain.enabled) {
+          brain.step(char, dms, subDt, this.propsManager, false);
+        } else {
+          char.isPureRagdoll = false;
+          char.balanceControlEnabled = true;
+          char.allowGroundActiveMotor = true;
+          char.muscleStiffness = 320.0;
+          char.muscleDamping = 38.0;
+          if (dms.activeBehaviors) dms.activeBehaviors['balance'] = true;
+          dms.behaviorWeights['balance'] = 1.0;
+        }
+
+        if (this.propsManager && typeof this.propsManager.applyFluidForces === 'function') {
+          this.propsManager.applyFluidForces(char, subDt, simTime);
+        }
+
+        // Pass null for activeLayers so dms.update() synthesizes layers from activeBehaviors + behaviorWeights!
+        dms.update(subDt, null, 0, TimelineEngine.computeLayerWeight, this.propsManager);
+        if (typeof char.update === 'function') {
+          char.update(subDt);
+        } else if (typeof char.applyMotorTorques === 'function') {
+          char.applyMotorTorques(subDt);
+        }
+      }
+
+      if (typeof stepPhysicsFn === 'function') stepPhysicsFn(subDt);
+    }
+
+    // Sync 3D visual meshes from physics rigid bodies
+    for (const actor of actorsToStep) {
+      if (actor.character && actor.character.bodies) {
+        for (const b of Object.values(actor.character.bodies)) {
+          if (!b || !b.rigidBody || !b.mesh) continue;
+          const tr = b.rigidBody.translation();
+          const rot = b.rigidBody.rotation();
+          b.mesh.position.set(tr.x, tr.y, tr.z);
+          b.mesh.quaternion.set(rot.x, rot.y, rot.z, rot.w);
+        }
+      }
+      const bridge = actor.mixamoBridge || (actor.id === 'actor-1' ? this.characterBridge : null);
+      if (bridge && bridge.isVisible) {
+        bridge.update();
+      }
+    }
+
+    // Record live take if armed
+    if (this.isRecordingTake) {
+      const activeChar = this.getActor(this.activeActorId)?.character || this.character;
+      const sample = EuphoriaBrain.captureCharacterFrame(activeChar, this._takeBasePelvis);
+      if (sample) {
+        if (!this._takeBasePelvis) this._takeBasePelvis = sample.pelvisPos;
+        this.recordedTakeFrames.push({
+          localRotations: sample.localRotations,
+          rootOffset: sample.rootOffset
+        });
+      }
+    }
+  }
+
   registerCustomAnimation(clipData) {
     if (!clipData || !clipData.id || !Array.isArray(clipData.frames)) return null;
     this.customAnimations.set(clipData.id, clipData);
@@ -145,21 +286,24 @@ export class TimelineEngine {
 
     if (duration <= 0) return 1.0;
 
+    // Layers starting at frame 0 have no prior state to crossfade from, so apply immediately on frame 0
+    const effectiveBIn = s <= 0 ? 0 : bIn;
+
     // Overlapping blendIn and blendOut (trapezoid becomes triangle)
-    if (bIn + bOut > duration) {
-      const mid = s + (duration * (bIn / (bIn + bOut)));
+    if (effectiveBIn + bOut > duration) {
+      const mid = s + (duration * (effectiveBIn / Math.max(0.001, effectiveBIn + bOut)));
       if (frame <= mid) {
-        const t = (frame - s) / Math.max(0.001, mid - s);
-        return 3 * t * t - 2 * t * t * t;
+        const t = effectiveBIn <= 0 ? 1.0 : (frame - s + 1) / Math.max(1.0, (mid - s) + 1);
+        return Math.min(1.0, 3 * t * t - 2 * t * t * t);
       } else {
         const t = (e - frame) / Math.max(0.001, e - mid);
         return 3 * t * t - 2 * t * t * t;
       }
     }
 
-    // Blend-in phase
-    if (bIn > 0 && frame < s + bIn) {
-      const t = (frame - s) / bIn;
+    // Blend-in phase (use +1 so the very first active frame already carries non-zero weight)
+    if (effectiveBIn > 0 && frame < s + effectiveBIn) {
+      const t = Math.min(1.0, (frame - s + 1) / (effectiveBIn + 1));
       return 3 * t * t - 2 * t * t * t;
     }
 
@@ -209,10 +353,11 @@ export class TimelineEngine {
       type: layer.type || 'BEHAVIOR',
       startFrame: sf,
       endFrame: ef,
-      blendIn: layer.blendIn ?? 10,
+      blendIn: layer.blendIn ?? (sf === 0 ? 0 : 10),
       blendOut: layer.blendOut ?? 10,
       enabled: true,
       intensity: layer.intensity ?? 1.0,
+      muscleStrength: layer.muscleStrength ?? 1.0,
       speed: layer.speed ?? 1.0,
       color: layer.color || '#3b82f6',
 
@@ -1288,8 +1433,24 @@ export class TimelineEngine {
     }];
 
     for (let s = 0; s < substeps; s++) {
+      const simTime = (f + s / substeps) / this.fps;
+      if (this.propsManager) {
+        if (typeof this.propsManager.updateFluids === 'function') {
+          this.propsManager.updateFluids(simTime);
+        }
+        if (typeof this.propsManager.applyFluidForcesToProps === 'function') {
+          this.propsManager.applyFluidForcesToProps(dt, simTime);
+        }
+        if (typeof this.propsManager.checkDestructibleImpacts === 'function') {
+          this.propsManager.checkDestructibleImpacts(actorsToStep);
+        }
+        if (typeof this.propsManager.applyAdhesiveContacts === 'function') {
+          this.propsManager.applyAdhesiveContacts(actorsToStep, dt);
+        }
+      }
+
       for (const actor of actorsToStep) {
-        this.stepActorFrame(actor, f, dt, s);
+        this.stepActorFrame(actor, f, dt, s, simTime);
       }
 
       // Dynamic Two-Way Contact Constraints (Hero & Enemy Tackles/Grabs)
@@ -1399,6 +1560,33 @@ export class TimelineEngine {
     const activeBehaviors = this.layers.filter(l => l.type === 'BEHAVIOR' && this.isLayerActiveAtFrame(l, f, actor));
     const activeConstraints = this.layers.filter(l => l.type === 'CONSTRAINT' && this.isLayerActiveAtFrame(l, f, actor));
     const activePoses = this.layers.filter(l => l.type === 'ACTIVE_POSE' && this.isLayerActiveAtFrame(l, f, actor));
+    const activeSevers = this.layers.filter(l => l.type === 'SEVER' && this.isLayerActiveAtFrame(l, f, actor));
+
+    // Endorphin 2.7 SEVER Event: detach targeted joint when frame or impact trigger fires
+    if (activeSevers.length > 0 && typeof char.severJoint === 'function') {
+      for (const sev of activeSevers) {
+        char.severJoint(sev.targetJoint || 'LeftUpperArm_to_LeftForearm');
+      }
+    }
+
+    // Endorphin 2.7 SIMULATION Mode Event ('full' | 'collision_momentum' | 'collision_only' | 'no_simulation')
+    const activeSimEvents = this.layers.filter(l => l.type === 'SIMULATION' && this.isLayerActiveAtFrame(l, f, actor));
+    if (activeSimEvents.length > 0 && typeof char.setSimulationMode === 'function') {
+      const topSim = activeSimEvents[0];
+      const desiredMode = topSim.simMode || 'full';
+      if (char.simulationMode !== desiredMode) {
+        char.setSimulationMode(desiredMode);
+      }
+      if (desiredMode === 'no_simulation' || desiredMode === 'collision_only' || desiredMode === 'collision_momentum') {
+        if (activeAnim) {
+          const sample = this.sampleAnimationLayer(activeAnim, f - activeAnim.startFrame, f);
+          if (sample) char.applyForwardKinematics(sample.rootPos, sample.localRotations);
+        }
+        return;
+      }
+    } else if (char.simulationMode && char.simulationMode !== 'full' && typeof char.setSimulationMode === 'function') {
+      char.setSimulationMode('full');
+    }
 
     if (!actor.interruptedAnimIds) actor.interruptedAnimIds = new Set();
     const isAnimInterrupted = Boolean(activeAnim && actor.interruptedAnimIds.has(activeAnim.id));
@@ -1409,10 +1597,13 @@ export class TimelineEngine {
 
     const rawAnimWeight = (activeAnim && !isAnimInterrupted) ? TimelineEngine.computeLayerWeight(activeAnim, f) : 0;
 
-    // When no behavior or constraint is actively blending over the animation and no force has struck,
-    // let kinematic animation run cleanly through its entire duration (f <= activeAnim.endFrame),
-    // rather than letting blendOut prematurely abandon kinematic mode and dump momentum into a ragdoll fling.
-    const isKinematicCleanRun = activeAnim && !isAnimInterrupted && activeBehaviors.length === 0 && !forceHitActive && activeConstraints.length === 0;
+    // Explicit Endorphin Active Animation mode keeps the character in Full Dynamic Simulation
+    // from frame 0, tracking mocap keyframes with torque-limited muscles and yielding to impacts/overrides.
+    const isExplicitActiveAnim = Boolean(activeAnim && activeAnim.animSimMode === 'active');
+
+    // When no behavior or constraint is actively blending over a kinematic animation and no force has struck,
+    // let kinematic animation run cleanly through its entire duration (f <= activeAnim.endFrame).
+    const isKinematicCleanRun = activeAnim && !isExplicitActiveAnim && !isAnimInterrupted && activeBehaviors.length === 0 && !forceHitActive && activeConstraints.length === 0;
     const animWeight = (forceHitActive || isAnimInterrupted) ? 0.0 : (isKinematicCleanRun ? 1.0 : rawAnimWeight);
 
     const isPoseTrack = Boolean(activeAnim && !isAnimInterrupted && (activeAnim.animType === 'pose' || (Array.isArray(activeAnim.keyframes) && activeAnim.keyframes.length > 0)));
@@ -1435,8 +1626,8 @@ export class TimelineEngine {
         char.isPureRagdoll = false;
       }
       char.update(dt);
-    } else if (animWeight >= 0.999 && activeAnim && (!isPoseTrack || !activeAnim.isMotorized)) {
-      // 1B. PURE KINEMATIC ANIMATION (Procedural Gait, Retargeted Clip, or Non-Motorized Pose Track)
+    } else if (isKinematicCleanRun && animWeight >= 0.999 && activeAnim && (!isPoseTrack || !activeAnim.isMotorized)) {
+      // 1B. PURE KINEMATIC ANIMATION (only when Kinematic mode AND no overlapping Behaviors, Constraints, or Forces)
       const sample = this.sampleAnimationLayer(activeAnim, f - activeAnim.startFrame, f);
 
       // Endorphin 2.7.1 Sim-to-Anim Root Matching (seamless continuation from simulated Pelvis horizontal root)
@@ -1655,7 +1846,8 @@ export class TimelineEngine {
 
       const ragdollWeight = dms.behaviorWeights['ragdoll'] || 0;
       const isExplicitRagdoll = ragdollWeight > 0.5;
-      const hasActiveTracks = (totalActiveBehaviorWeight >= 0.01 || animWeight >= 0.01);
+      const hasEuphoriaBrain = Boolean(actor.euphoriaBrain && actor.euphoriaBrain.enabled);
+      const hasActiveTracks = (totalActiveBehaviorWeight >= 0.01 || animWeight >= 0.01 || hasEuphoriaBrain);
 
       if (isExplicitRagdoll) {
         char.isPureRagdoll = true;
@@ -1743,6 +1935,13 @@ export class TimelineEngine {
         }
       } else {
         char.isPureRagdoll = false;
+        // Restore motor stiffness/damping if previously zeroed by an inactive or ragdoll frame
+        if (!char.muscleStiffness || char.muscleStiffness < 10.0) {
+          char.muscleStiffness = 300.0;
+        }
+        if (!char.muscleDamping || char.muscleDamping < 5.0) {
+          char.muscleDamping = 35.0;
+        }
       }
 
       // Constraint Limb Compliance & Kinematic Anchor Management
@@ -1779,7 +1978,8 @@ export class TimelineEngine {
       }
 
       if (this.propsManager) {
-        this.propsManager.applyFluidForces(char, dt);
+        const simTime = (f + substepIdx / (this.substeps || 2)) / this.fps;
+        this.propsManager.applyFluidForces(char, dt, simTime);
       }
       if (dms.activeBehaviors.fluid && (!this.propsManager || this.propsManager.props.filter(p => p.type === 'fluid').length === 0)) {
         const waterSurfaceY = 0.65;
@@ -1799,35 +1999,153 @@ export class TimelineEngine {
         }
       }
 
+      // Autonomous Euphoria Brain integration inside Timeline Mode
+      const euphoriaActive = Boolean(actor.euphoriaBrain && actor.euphoriaBrain.enabled && !isExplicitRagdoll);
+      if (euphoriaActive) {
+        if (f === 0) actor.euphoriaBrain.reset();
+        actor.euphoriaBrain.step(char, dms, dt, this.propsManager, animWeight >= 0.01);
+      }
+
       // Update DMS behaviors (multi-layer limb-masked stack-ordered blending)
-      dms.update(dt, activeBehaviors, f, TimelineEngine.computeLayerWeight, this.propsManager);
+      // When Euphoria is active with no manual timeline behavior layers, pass null so Euphoria's synthesized behaviors execute!
+      const layersForDms = (euphoriaActive && (!activeBehaviors || activeBehaviors.length === 0)) ? null : activeBehaviors;
+      dms.update(dt, layersForDms, f, TimelineEngine.computeLayerWeight, this.propsManager);
+
+      char.isActiveAnimLocomotion = false;
 
       // Animation-to-Physics Crossfade (Endorphin Simulation Blending)
+      // Respect strict top-to-bottom track priority: if a Behavior layer sits ABOVE activeAnim
+      // in this.layers (lower index) and claims joint j.name, do not overwrite that joint with animation.
       if (animWeight > 0.001 && activeAnim) {
         const animSample = this.sampleAnimationLayer(activeAnim, f - activeAnim.startFrame, f);
         if (animSample) {
+          const animTrackIdx = this.layers.findIndex(l => l.id === activeAnim.id);
+          const overrides = dms.lastJointOverrides;
           for (const j of char.joints) {
             const rot = animSample.localRotations[j.childName];
             if (rot) {
-              j.targetAngle.x = j.targetAngle.x * (1 - animWeight) + rot[0] * animWeight;
-              j.targetAngle.y = j.targetAngle.y * (1 - animWeight) + rot[1] * animWeight;
-              j.targetAngle.z = j.targetAngle.z * (1 - animWeight) + rot[2] * animWeight;
+              let effectiveAnimW = animWeight;
+              if (overrides && overrides.has(j.name)) {
+                const claim = overrides.get(j.name);
+                const behTrackIdx = claim.layerId ? this.layers.findIndex(l => l.id === claim.layerId) : -1;
+                if (behTrackIdx !== -1 && (animTrackIdx === -1 || behTrackIdx < animTrackIdx)) {
+                  // Behavior is ABOVE the Animation track: let behavior retain its claimed weight on this joint
+                  effectiveAnimW = animWeight * (1.0 - Math.min(1.0, claim.weight));
+                }
+              }
+              if (effectiveAnimW > 0.001) {
+                j.targetAngle.x = j.targetAngle.x * (1 - effectiveAnimW) + rot[0] * effectiveAnimW;
+                j.targetAngle.y = j.targetAngle.y * (1 - effectiveAnimW) + rot[1] * effectiveAnimW;
+                j.targetAngle.z = j.targetAngle.z * (1 - effectiveAnimW) + rot[2] * effectiveAnimW;
+                const animStr = activeAnim.muscleStrength ?? 1.0;
+                j.motorStrengthScale = (j.motorStrengthScale ?? 1.0) * (1 - effectiveAnimW) + animStr * effectiveAnimW;
+              }
             }
           }
 
           const pelvis = char.bodies['Pelvis'];
+          const upperSpine = char.bodies['UpperSpine'];
           const sensors = char.sensors || { tiltAngle: 0 };
-          const isFallen = pelvis ? (pelvis.rigidBody.translation().y < 0.55 || sensors.tiltAngle > 38.0) : false;
-          if (pelvis && !isFallen && animSample.walkVel && !isAnimInterrupted && !forceHitActive) {
+          const isFallen = pelvis ? (pelvis.rigidBody.translation().y < 0.48 || sensors.tiltAngle > 52.0) : false;
+
+          if (pelvis && !isFallen && !isAnimInterrupted && !forceHitActive) {
+            char.isActiveAnimLocomotion = true;
+            const animStr = activeAnim.muscleStrength ?? 1.0;
+            const pTr = pelvis.rigidBody.translation();
+            const pVel = pelvis.rigidBody.linvel ? pelvis.rigidBody.linvel() : { x: 0, y: 0, z: 0 };
+            const spawnOff = char.spawnOffset || { x: 0, y: 0, z: 0 };
             const yaw = char.spawnYaw || 0;
-            const fwdZ = Math.cos(yaw) * animSample.walkVel * 10.0 * animWeight;
-            const fwdX = Math.sin(yaw) * animSample.walkVel * 10.0 * animWeight;
-            pelvis.rigidBody.applyImpulse({ x: fwdX * dt, y: 0, z: fwdZ * dt }, true);
+            const cosY = Math.cos(yaw);
+            const sinY = Math.sin(yaw);
+
+            // Target world root position & velocity from animSample.rootPos (rotated by spawnYaw)
+            const rp = animSample.rootPos || { x: 0, y: 0.94, z: 0 };
+            const nextSample = this.sampleAnimationLayer(activeAnim, (f - activeAnim.startFrame) + 1, f + 1);
+            const nrp = nextSample?.rootPos || rp;
+
+            const toWorldXZ = (lx, lz) => ({
+              x: spawnOff.x + lx * cosY + lz * sinY,
+              z: spawnOff.z - lx * sinY + lz * cosY
+            });
+
+            const curW = toWorldXZ(rp.x || 0, rp.z || 0);
+            const nxtW = toWorldXZ(nrp.x || 0, nrp.z || 0);
+            // +6cm stride clearance prevents swing-foot toe snagging on floor during running/walking clips
+            const targetY = spawnOff.y + (rp.y || 0.94) + 0.06;
+
+            // Instantaneous clip root velocity (falls back to walkVel along facing yaw if clip is in-place)
+            let desVx = (nxtW.x - curW.x) * this.fps;
+            let desVy = ((nrp.y || 0.94) - (rp.y || 0.94)) * this.fps;
+            let desVz = (nxtW.z - curW.z) * this.fps;
+            if (Math.hypot(desVx, desVz) < 0.08 && animSample.walkVel) {
+              desVx = sinY * animSample.walkVel;
+              desVz = cosY * animSample.walkVel;
+            }
+
+            // Force-limited Active Animation Root PD Tracker:
+            // Tracks clip root position, height, and velocity while remaining force-clamped by animStr
+            // so heavy obstacles/forces still physically deflect or trip the character.
+            const kpRoot = 900.0 * animStr * animWeight;
+            const kdRoot = 135.0 * animStr * animWeight;
+            const maxHorizForce = 1100.0 * animStr * animWeight;
+            const maxVertForce = 1400.0 * animStr * animWeight;
+
+            const hasRootDisp = Math.hypot(rp.x || 0, rp.z || 0) > 0.03;
+            const fx = THREE.MathUtils.clamp(
+              (hasRootDisp ? (curW.x - pTr.x) * kpRoot * 0.95 : 0) + (desVx - (pVel.x || 0)) * kdRoot * 2.2,
+              -maxHorizForce, maxHorizForce
+            );
+            const fy = THREE.MathUtils.clamp(
+              (targetY - pTr.y) * kpRoot * 1.65 + (desVy - (pVel.y || 0)) * kdRoot * 1.4,
+              -maxVertForce * 0.5, maxVertForce
+            );
+            const fz = THREE.MathUtils.clamp(
+              (hasRootDisp ? (curW.z - pTr.z) * kpRoot * 0.95 : 0) + (desVz - (pVel.z || 0)) * kdRoot * 2.2,
+              -maxHorizForce, maxHorizForce
+            );
+
+            pelvis.rigidBody.applyImpulse({ x: fx * dt * 0.65, y: fy * dt * 0.72, z: fz * dt * 0.65 }, true);
+            if (upperSpine?.rigidBody) {
+              upperSpine.rigidBody.applyImpulse({ x: fx * dt * 0.35, y: fy * dt * 0.28, z: fz * dt * 0.35 }, true);
+            }
+
+            // Strong Upright Pelvis & Torso Orientation PD Stabilization (prevents face-plant tripping torque!)
+            const pRot = pelvis.rigidBody.rotation();
+            const qCur = new THREE.Quaternion(pRot.x, pRot.y, pRot.z, pRot.w);
+            const pelvEul = animSample.localRotations?.['Pelvis'] || [0, 0, 0];
+            const qPelvLocal = new THREE.Quaternion().setFromEuler(new THREE.Euler(pelvEul[0], pelvEul[1], pelvEul[2]));
+            const qTarget = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw).multiply(qPelvLocal);
+            const qErr = qTarget.multiply(qCur.clone().invert());
+            if (qErr.w < 0) { qErr.x = -qErr.x; qErr.y = -qErr.y; qErr.z = -qErr.z; qErr.w = -qErr.w; }
+            const pAng = pelvis.rigidBody.angvel ? pelvis.rigidBody.angvel() : { x: 0, y: 0, z: 0 };
+            const rotKp = 850.0 * animStr * animWeight;
+            const rotKd = 95.0 * animStr * animWeight;
+            const maxRotT = 520.0 * animStr * animWeight;
+            const tx = THREE.MathUtils.clamp((qErr.x * 2 * rotKp - (pAng.x || 0) * rotKd) * dt, -maxRotT * dt, maxRotT * dt);
+            const ty = THREE.MathUtils.clamp((qErr.y * 2 * rotKp - (pAng.y || 0) * rotKd) * dt, -maxRotT * dt, maxRotT * dt);
+            const tz = THREE.MathUtils.clamp((qErr.z * 2 * rotKp - (pAng.z || 0) * rotKd) * dt, -maxRotT * dt, maxRotT * dt);
+            pelvis.rigidBody.applyTorqueImpulse({ x: tx, y: ty, z: tz }, true);
+            if (upperSpine?.rigidBody) {
+              // Direct upright orientation PD on UpperSpine compensates for forward COM shift when arms are raised
+              const uRot = upperSpine.rigidBody.rotation();
+              const qUCur = new THREE.Quaternion(uRot.x, uRot.y, uRot.z, uRot.w);
+              const qUTarget = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+              const qUErr = qUTarget.multiply(qUCur.clone().invert());
+              if (qUErr.w < 0) { qUErr.x = -qUErr.x; qUErr.y = -qUErr.y; qUErr.z = -qUErr.z; qUErr.w = -qUErr.w; }
+              const uAng = upperSpine.rigidBody.angvel ? upperSpine.rigidBody.angvel() : { x: 0, y: 0, z: 0 };
+              const uKp = 420.0 * animStr * animWeight;
+              const uKd = 48.0 * animStr * animWeight;
+              const uMax = 260.0 * animStr * animWeight;
+              upperSpine.rigidBody.applyTorqueImpulse({
+                x: THREE.MathUtils.clamp((qUErr.x * 2 * uKp - (uAng.x || 0) * uKd) * dt, -uMax * dt, uMax * dt),
+                y: THREE.MathUtils.clamp((qUErr.y * 2 * uKp - (uAng.y || 0) * uKd) * dt, -uMax * dt, uMax * dt),
+                z: THREE.MathUtils.clamp((qUErr.z * 2 * uKp - (uAng.z || 0) * uKd) * dt, -uMax * dt, uMax * dt)
+              }, true);
+            }
           }
         }
-        const baseStiff = 300.0 * (activeAnim.muscleStiffness ?? 1.0) * animWeight;
-        const complianceScale = totalActiveBehaviorWeight > 0.01 ? 0.65 : 1.0;
-        char.muscleStiffness = Math.max(60.0, baseStiff * complianceScale);
+        const baseStiff = 440.0 * (activeAnim.muscleStiffness ?? 1.0) * animWeight;
+        char.muscleStiffness = Math.max(80.0, baseStiff);
         char.isPureRagdoll = false;
       }
 
@@ -1906,10 +2224,16 @@ export class TimelineEngine {
         }
       }
 
-      // Dynamic muscle stiffness modulation for Legs Straighten
+      // Dynamic muscle stiffness modulation for Legs Straighten & Endorphin 2.7 Whole Body Stiffness
       if (dms.activeBehaviors.legsStraighten) {
         const sw = (dms.behaviorWeights.legsStraighten ?? 0);
         char.muscleStiffness = THREE.MathUtils.lerp(300.0, 550.0, sw);
+      }
+      if (dms.activeBehaviors.bodyStiffness) {
+        const bsw = (dms.behaviorWeights.bodyStiffness ?? 0);
+        const bsInt = dms.behaviorParams.bodyStiffness?.intensity ?? 1.0;
+        char.muscleStiffness = THREE.MathUtils.lerp(char.muscleStiffness || 300.0, 680.0 * bsInt, Math.min(1.0, bsw));
+        char.muscleDamping = THREE.MathUtils.lerp(char.muscleDamping || 35.0, 75.0 * bsInt, Math.min(1.0, bsw));
       }
 
       // Enforce Endorphin 2.7.1 Bone Constraints (World Pin, Prop/Object Pinning, Actor-to-Actor Bone Pinning, Hold Proximity, Spring)
@@ -2221,13 +2545,19 @@ export class TimelineEngine {
         }
       }
 
+      if (this.propsManager && typeof this.propsManager.updateFluids === 'function') {
+        this.propsManager.updateFluids(f / this.fps);
+      }
       if (data.props && this.propsManager && this.propsManager.props) {
         for (const p of this.propsManager.props) {
+          if (p.type === 'fluid') continue;
           if (!p.isDynamic && p.initPos) {
             p.mesh.position.set(p.initPos.x, p.initPos.y, p.initPos.z);
             if (p.initRot) p.mesh.quaternion.set(p.initRot.x, p.initRot.y, p.initRot.z, p.initRot.w);
-            p.rigidBody.setTranslation(p.initPos, true);
-            if (p.initRot) p.rigidBody.setRotation(p.initRot, true);
+            if (p.rigidBody) {
+              p.rigidBody.setTranslation(p.initPos, true);
+              if (p.initRot) p.rigidBody.setRotation(p.initRot, true);
+            }
             continue;
           }
           const ptr = data.props[p.id];

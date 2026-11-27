@@ -358,6 +358,35 @@ export const NATURAL_STANCE_ROTATIONS = {
   Head: [0.02, 0, 0]
 };
 
+// Endorphin 2.7 EffectorSkeletal Anatomical Max Torque Table (τ_max in N·m)
+// Strong core/hips/knees resist gravity & stance loads; compliant arms/wrists/neck yield organically under high-G impact
+export const ANATOMICAL_MAX_TORQUE = {
+  'Pelvis_to_LowerSpine': 230.0,
+  'LowerSpine_to_UpperSpine': 195.0,
+  'UpperSpine_to_Neck': 55.0,
+  'Neck_to_Head': 42.0,
+  'Pelvis_to_LeftThigh': 220.0,
+  'Pelvis_to_RightThigh': 220.0,
+  'LeftThigh_to_LeftCalf': 160.0,
+  'RightThigh_to_RightCalf': 160.0,
+  'LeftCalf_to_LeftFoot': 95.0,
+  'RightCalf_to_RightFoot': 95.0,
+  'UpperSpine_to_LeftShoulder': 110.0,
+  'UpperSpine_to_RightShoulder': 110.0,
+  'LeftShoulder_to_LeftUpperArm': 135.0,
+  'RightShoulder_to_RightUpperArm': 135.0,
+  'LeftUpperArm_to_LeftForearm': 90.0,
+  'RightUpperArm_to_RightForearm': 90.0,
+  'LeftForearm_to_LeftHand': 38.0,
+  'RightForearm_to_RightHand': 38.0
+};
+
+// Reusable scratch objects for zero-GC torque saturation math
+const _qParent = new THREE.Quaternion();
+const _qChild = new THREE.Quaternion();
+const _qRel = new THREE.Quaternion();
+const _eRel = new THREE.Euler(0, 0, 0, 'XYZ');
+
 export class BiomechanicalCharacter {
   constructor(world, scene, initialPos = { x: 0, y: 0.95, z: 0 }, actorIndex = 0, options = {}) {
     this.world = world;
@@ -373,6 +402,7 @@ export class BiomechanicalCharacter {
     this.visualMeshes = [];
     this.muscleStiffness = 300.0;
     this.muscleDamping = 35.0;
+    this.muscleStrength = 1.0; // Endorphin τ_max global strength multiplier (0.0 – 2.0)
     this.isKinematic = true;
     this.isPureRagdoll = false;
     this.impactShockTimer = 0.0;
@@ -490,7 +520,7 @@ export class BiomechanicalCharacter {
       // Apply Endorphin's segmented <CollisionSurface> self-collision bitmask + multi-actor mutual collision
       const colGroup = getActorCollisionGroups(seg.name, this.actorIndex);
       colDesc.setCollisionGroups(colGroup);
-      this.world.createCollider(colDesc, rb);
+      const collider = this.world.createCollider(colDesc, rb);
 
       // Create rich Endorphin stylized biomechanical mannequin visual group
       const mesh = this.createMannequinVisual(seg);
@@ -506,6 +536,7 @@ export class BiomechanicalCharacter {
       this.bodies[seg.name] = {
         name: seg.name,
         rigidBody: rb,
+        collider: collider,
         mesh: mesh,
         type: seg.type,
         mass: seg.mass,
@@ -572,7 +603,7 @@ export class BiomechanicalCharacter {
 
         const colGroup = getActorCollisionGroups(name, this.actorIndex);
         colDesc.setCollisionGroups(colGroup);
-        this.world.createCollider(colDesc, b.rigidBody);
+        b.collider = this.world.createCollider(colDesc, b.rigidBody);
       }
     }
   }
@@ -1132,6 +1163,9 @@ export class BiomechanicalCharacter {
   }
 
   resetToTPose() {
+    this.restoreSeveredJoints();
+    this.simulationMode = 'full';
+    this._setCollidersEnabled(true);
     this.setDynamicMode(false);
     this.isPureRagdoll = false;
     this.impactShockTimer = 0.0;
@@ -1167,6 +1201,9 @@ export class BiomechanicalCharacter {
   }
 
   resetToNaturalStance() {
+    this.restoreSeveredJoints();
+    this.simulationMode = 'full';
+    this._setCollidersEnabled(true);
     this.setDynamicMode(false);
     this.isPureRagdoll = false;
     this.impactShockTimer = 0.0;
@@ -1267,24 +1304,32 @@ export class BiomechanicalCharacter {
     const pelvis = this.bodies['Pelvis'];
     const pelvisY = pelvis.rigidBody.translation().y;
     
-    // Natural Ground Rest Detection:
-    // Only applies when character has actually landed or is in physical contact with the ground/props:
-    const isGroundedOrNearFloor = pelvisY < 0.35 || this.sensors.hasGroundContact;
+    // Natural Ground Rest Detection & Progressive Settling:
+    // Smoothly decays motor stiffness & strength over ~0.45s once collapsed onto floor/props
+    const groundY = this.sensors.groundSurfaceY ?? 0.0;
+    const pelvisRelY = pelvisY - groundY;
+    const isGroundedOrNearFloor = pelvisRelY < 0.35 || this.sensors.hasGroundContact;
     const isGroundRest = isGroundedOrNearFloor && (
-      pelvisY < 0.28 ||
-      (this.sensors.tiltAngle > 55 && (this.sensors.handsGrounded || this.sensors.bodyGrounded || pelvisY < 0.36)) ||
-      (pelvisY < 0.45 && this.sensors.hasGroundContact && (this.sensors.handsGrounded || this.sensors.bodyGrounded))
+      pelvisRelY < 0.28 ||
+      (this.sensors.tiltAngle > 55 && (this.sensors.handsGrounded || this.sensors.bodyGrounded || pelvisRelY < 0.36)) ||
+      (pelvisRelY < 0.45 && this.sensors.hasGroundContact && (this.sensors.handsGrounded || this.sensors.bodyGrounded))
     );
 
     if (isGroundRest && !this.allowGroundActiveMotor) {
-      this.applyPassiveRagdollDynamics(dt);
-      return;
+      this.groundSettleTimer = Math.min(1.0, (this.groundSettleTimer || 0) + dt * 2.2);
+      if (this.groundSettleTimer >= 0.98) {
+        this.applyPassiveRagdollDynamics(dt);
+        return;
+      }
+    } else {
+      this.groundSettleTimer = Math.max(0.0, (this.groundSettleTimer || 0) - dt * 4.0);
     }
+    const settleScale = 1.0 - (this.groundSettleTimer || 0) * 0.92;
 
     // Smoothly restore motor rigidity after impact shock wave (avoids secondary violent snap)
-    const shockScale = this.impactShockTimer > 0
+    const shockScale = (this.impactShockTimer > 0
       ? 0.22 + 0.78 * Math.pow(1.0 - Math.min(1.0, this.impactShockTimer / 0.26), 2)
-      : 1.0;
+      : 1.0) * settleScale;
 
     // Endorphin Dynamic Impact Yielding:
     // When hands touch the ground during a fall or steep tilt, arm and leg motor torques
@@ -1300,6 +1345,7 @@ export class BiomechanicalCharacter {
     const baseDamp = this.muscleDamping > 0.5 ? Math.max(1.0, this.muscleDamping * 0.60 * shockScale) : 0.5;
 
     for (const j of this.joints) {
+      if (j.isSevered) continue;
       const h = j.joint.handle;
       const raw = j.joint.rawSet;
 
@@ -1329,16 +1375,107 @@ export class BiomechanicalCharacter {
       const s = baseStiff * weight * yieldMod;
       const d = baseDamp * weight * yieldMod;
 
+      // Endorphin EffectorSkeletal Torque Saturation: τ = clamp(k_p * Δθ - k_d * ω, -τ_max, τ_max)
+      // Scale effective implicit stiffness per axis so requested restoring torque never exceeds τ_max.
+      const baseMaxTorque = ANATOMICAL_MAX_TORQUE[j.name] ?? 110.0;
+      const strengthMult = Math.max(0.05, (this.muscleStrength ?? 1.0) * (j.motorStrengthScale ?? 1.0));
+      const locoLegBoost = (this.isActiveAnimLocomotion && (j.name.includes('Thigh') || j.name.includes('Calf') || j.name.includes('Foot') || j.name.includes('Spine'))) ? 1.65 : 1.0;
+      const tauMax = baseMaxTorque * strengthMult * locoLegBoost * yieldMod * shockScale;
+
+      let errX = 0, errY = 0, errZ = 0;
+      const pBody = this.bodies[j.parentName]?.rigidBody;
+      const cBody = this.bodies[j.childName]?.rigidBody;
+      if (pBody && cBody) {
+        const pr = pBody.rotation();
+        const cr = cBody.rotation();
+        _qParent.set(pr.x, pr.y, pr.z, pr.w);
+        _qChild.set(cr.x, cr.y, cr.z, cr.w);
+        _qRel.copy(_qParent).invert().multiply(_qChild);
+        _eRel.setFromQuaternion(_qRel, 'XYZ');
+        errX = Math.abs(j.targetAngle.x - _eRel.x);
+        errY = Math.abs(j.targetAngle.y - _eRel.y);
+        errZ = Math.abs(j.targetAngle.z - _eRel.z);
+      }
+
+      const satStiff = (err) => {
+        if (s <= 0.001) return 0.0;
+        const reqTorque = s * err;
+        if (reqTorque <= tauMax) return s;
+        return tauMax / Math.max(err, 0.001);
+      };
+
       if (j.config.type === 'revolute') {
-        raw.jointConfigureMotor(h, 3, j.targetAngle.x, 0.0, s, d);
+        raw.jointConfigureMotor(h, 3, j.targetAngle.x, 0.0, satStiff(errX), d);
       } else {
-        raw.jointConfigureMotor(h, 3, j.targetAngle.x, 0.0, s, d);
-        raw.jointConfigureMotor(h, 4, j.targetAngle.y, 0.0, s, d);
-        raw.jointConfigureMotor(h, 5, j.targetAngle.z, 0.0, s, d);
+        raw.jointConfigureMotor(h, 3, j.targetAngle.x, 0.0, satStiff(errX), d);
+        raw.jointConfigureMotor(h, 4, j.targetAngle.y, 0.0, satStiff(errY), d);
+        raw.jointConfigureMotor(h, 5, j.targetAngle.z, 0.0, satStiff(errZ), d);
       }
     }
 
     this.applyFloorContactStiction(dt);
+  }
+
+  // Endorphin 2.7 Simulation Modes: 'full' | 'collision_momentum' | 'collision_only' | 'no_simulation'
+  setSimulationMode(mode = 'full') {
+    const valid = ['full', 'collision_momentum', 'collision_only', 'no_simulation'];
+    const m = valid.includes(mode) ? mode : 'full';
+    this.simulationMode = m;
+    if (m === 'full') {
+      this.setDynamicMode(true);
+      this._setCollidersEnabled(true);
+    } else if (m === 'collision_momentum' || m === 'collision_only') {
+      this.setDynamicMode(false);
+      this._setCollidersEnabled(true);
+    } else if (m === 'no_simulation') {
+      this.setDynamicMode(false);
+      this._setCollidersEnabled(false);
+    }
+  }
+
+  _setCollidersEnabled(enabled) {
+    if (!this.bodies) return;
+    for (const [name, b] of Object.entries(this.bodies)) {
+      const grp = enabled ? getActorCollisionGroups(name, this.actorIndex) : 0x00000000;
+      if (b.rigidBody && typeof b.rigidBody.numColliders === 'function') {
+        const count = b.rigidBody.numColliders();
+        for (let i = 0; i < count; i++) {
+          const col = b.rigidBody.collider(i);
+          if (col && typeof col.setCollisionGroups === 'function') {
+            col.setCollisionGroups(grp);
+            if (i === 0) b.collider = col;
+          }
+        }
+      } else if (b.collider && typeof b.collider.setCollisionGroups === 'function') {
+        b.collider.setCollisionGroups(grp);
+      }
+    }
+  }
+
+  // Endorphin 2.7 SEVER Event: detaches a skeletal joint during simulation (restored cleanly on reset)
+  severJoint(jointName) {
+    if (!this.joints) return false;
+    const j = this.joints.find(jt => jt.name === jointName || jt.childName === jointName);
+    if (!j || j.isSevered) return false;
+    try {
+      if (this.world && j.joint && typeof this.world.removeImpulseJoint === 'function') {
+        this.world.removeImpulseJoint(j.joint, true);
+      }
+    } catch (e) {}
+    j.isSevered = true;
+    return true;
+  }
+
+  restoreSeveredJoints() {
+    if (!this.joints || !this.joints.some(j => j.isSevered)) return;
+    // Remove remaining intact joints and recreate clean anatomical skeleton
+    for (const j of this.joints) {
+      if (!j.isSevered && this.world && j.joint) {
+        try { this.world.removeImpulseJoint(j.joint, true); } catch (e) {}
+      }
+    }
+    this.joints = [];
+    this.createAnatomicalJoints();
   }
 
   // Native WASM 3-DOF angular limits (rawSet.jointSetLimits) are solved directly inside Rapier's 32-iteration PGS solver
@@ -1354,6 +1491,7 @@ export class BiomechanicalCharacter {
     // allowing complete natural gravitational collapse where every limb, torso, pelvis,
     // and head settle 100% flat onto the floor or collision props.
     for (const j of this.joints) {
+      if (j.isSevered) continue;
       const h = j.joint.handle;
       const raw = j.joint.rawSet;
 
@@ -1390,6 +1528,52 @@ export class BiomechanicalCharacter {
       const onFloor = bottomY <= 0.025;
 
       if (onFloor) {
+        // Asymmetric Stance-Lock vs Swing-Lift foot friction (GTA IV / RDR2 heavy grounded weight!):
+        // - During Active Animation locomotion: low damping so swing legs glide cleanly.
+        // - During Dynamic Balance STUMBLING: the SWINGING foot unlocks (0.08 damping) to lift & stride freely,
+        //   while the PLANTED STANCE foot locks firmly to the ground (high friction, zero ice-skating!).
+        const isBalanceStepping = Boolean(this.dynamicBalance && this.dynamicBalance.state === 'STUMBLING');
+        if (this.isActiveAnimLocomotion && (name === 'LeftFoot' || name === 'RightFoot')) {
+          b.rigidBody.setLinearDamping(0.15);
+          b.rigidBody.setAngularDamping(0.8);
+          continue;
+        }
+        if (isBalanceStepping && (name === 'LeftFoot' || name === 'RightFoot')) {
+          const swingFootName = this.dynamicBalance.steppingFoot === 'Left' ? 'LeftFoot' : 'RightFoot';
+          const isSwingFoot = (name === swingFootName && this.dynamicBalance.stepPhase < 0.78);
+          if (isSwingFoot) {
+            b.rigidBody.setLinearDamping(0.08);
+            b.rigidBody.setAngularDamping(0.4);
+            continue;
+          } else {
+            // Planted stance foot: high ground grip so the body pivots over the ankle instead of ice-skating!
+            b.rigidBody.setLinearDamping(5.5);
+            b.rigidBody.setAngularDamping(2.8);
+            const flv = b.rigidBody.linvel();
+            const fSpd = Math.hypot(flv.x, flv.z);
+            if (fSpd > 0.01 && Math.abs(flv.y) < 0.25) {
+              const pin = Math.min(0.65, dt * 28.0);
+              b.rigidBody.applyImpulse({
+                x: -flv.x * b.mass * pin,
+                y: 0,
+                z: -flv.z * b.mass * pin
+              }, true);
+            }
+            continue;
+          }
+        }
+        // Standing planted feet: firm ground grip (no micro-sliding!)
+        if ((name === 'LeftFoot' || name === 'RightFoot') && !this.isPureRagdoll && this.balanceControlEnabled) {
+          b.rigidBody.setLinearDamping(4.8);
+          b.rigidBody.setAngularDamping(2.5);
+          const flv = b.rigidBody.linvel();
+          const fSpd = Math.hypot(flv.x, flv.z);
+          if (fSpd > 0.005 && fSpd < 0.65 && Math.abs(flv.y) < 0.2) {
+            const pin = Math.min(0.55, dt * 22.0) * stictionShockScale;
+            b.rigidBody.applyImpulse({ x: -flv.x * b.mass * pin, y: 0, z: -flv.z * b.mass * pin }, true);
+          }
+          continue;
+        }
         // Subtle damping upon ground contact to absorb micro-vibrations without locking
         b.rigidBody.setLinearDamping(1.2);
         b.rigidBody.setAngularDamping(1.5);
@@ -1647,11 +1831,14 @@ export class BiomechanicalCharacter {
     const fy = THREE.MathUtils.clamp(disp.y * stiffness - relVel.y * damping, -420, 420);
     const fz = THREE.MathUtils.clamp(disp.z * stiffness - relVel.z * damping, -420, 420);
 
-    // Equal and opposite internal virtual-muscle impulse (Endorphin VMCS internal actuator)
+    // Exact Newton's 3rd Law internal virtual-muscle impulse (net external force = 0.0)
+    // Prevents arm/hand VirtualMuscle drives (like Hands Covering Face) from pulling the whole torso forward!
+    const midRatio = midB?.rigidBody ? 0.20 : 0.0;
+    const rootReaction = -(1.0 + midRatio);
     endB.rigidBody.applyImpulse({ x: fx * dt, y: fy * dt, z: fz * dt }, true);
-    rootB.rigidBody.applyImpulse({ x: -fx * dt * 0.45, y: -fy * dt * 0.45, z: -fz * dt * 0.45 }, true);
+    rootB.rigidBody.applyImpulse({ x: fx * dt * rootReaction, y: fy * dt * rootReaction, z: fz * dt * rootReaction }, true);
     if (midB?.rigidBody) {
-      midB.rigidBody.applyImpulse({ x: fx * dt * 0.25, y: fy * dt * 0.25, z: fz * dt * 0.25 }, true);
+      midB.rigidBody.applyImpulse({ x: fx * dt * midRatio, y: fy * dt * midRatio, z: fz * dt * midRatio }, true);
     }
 
     // Bias elbow / knee flexion angle based on virtual muscle extension ratio

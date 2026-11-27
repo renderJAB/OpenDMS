@@ -121,7 +121,9 @@ export class AIStuntDirector {
     // 6. Scene Props (@prop:) & Actors (@actor:)
     const propsAndActors = [
       { tag: '@prop:Crate', type: 'prop', rawKey: 'crate', label: 'Spawn Hurdle Crate', category: 'Prop', icon: '📦', color: '#f59e0b', desc: 'Spawns physical wooden obstacle crate ahead of character' },
-      { tag: '@prop:FluidPool', type: 'prop', rawKey: 'fluid', label: 'Spawn Water Pool', category: 'Prop', icon: '🌊', color: '#0284c7', desc: 'Spawns 3D hydrodynamic buoyancy water pool' },
+      { tag: '@prop:GlassWall', type: 'prop', rawKey: 'glass', label: 'Spawn Shattering Glass Wall', category: 'Destructible Prop', icon: '🪟', color: '#7dd3fc', desc: 'Spawns a breakable glass wall that shatters into 16 physics shards on impact' },
+      { tag: '@prop:BreakableWood', type: 'prop', rawKey: 'wood', label: 'Spawn Breakable Wood Crate', category: 'Destructible Prop', icon: '🪵', color: '#b45309', desc: 'Spawns a destructible wooden crate that splinters on impact' },
+      { tag: '@prop:FluidPool', type: 'prop', rawKey: 'fluid', label: 'Spawn Water Pool (2.7)', category: 'Prop', icon: '🌊', color: '#0284c7', desc: 'Spawns Endorphin 2.7 hydrodynamic fluid volume with buoyancy, stream & waves' },
       { tag: '@prop:Projectile', type: 'prop', rawKey: 'projectile', label: 'Launch Bowling Ball', category: 'Prop', icon: '⚽', color: '#ef4444', desc: 'Fires high-velocity physical sphere at torso' },
       { tag: '@actor:1', type: 'actor', rawKey: 'actor-1', label: 'Target Actor 1 (Hero)', category: 'Actor', icon: '🔵', color: '#38bdf8', desc: 'Routes subsequent animations & behaviors to Actor 1' },
       { tag: '@actor:2', type: 'actor', rawKey: 'actor-2', label: 'Target Actor 2 (Opponent)', category: 'Actor', icon: '🟠', color: '#f97316', desc: 'Spawns and routes subsequent tracks to Actor 2' }
@@ -960,6 +962,28 @@ export class AIStuntDirector {
       explanations.push(`⚽ **Projectile Strike**: Character begins in compliant Natural Standing Balance, executes anticipation head shield, absorbs high-velocity impact with knee yield, and stumbles into recovery.`);
     }
 
+    // DESTRUCTIBLE GLASS / WOOD BREAKTHROUGH STUNT
+    if (lower.includes('glass') || lower.includes('window') || lower.includes('shatter')) {
+      if (!plan.props.includes('glass')) plan.props.push('glass');
+      explanations.push(`🪟 **Shattering Glass Wall**: Placed breakable glass pane ahead of character (shatters into 16 dynamic shards on impact).`);
+    }
+    if (lower.includes('wood') || lower.includes('splinter') || lower.includes('breakable')) {
+      if (!plan.props.includes('wood')) plan.props.push('wood');
+      explanations.push(`🪵 **Breakable Wood Crate**: Placed destructible wood obstacle ahead of character.`);
+    }
+    if (lower.includes('sever') || lower.includes('detach')) {
+      plan.layers.push({
+        id: 'layer_ai_sever',
+        name: '✂️ Sever Left Forearm',
+        type: 'SEVER',
+        startFrame: 35,
+        endFrame: 50,
+        targetJoint: 'LeftUpperArm_to_LeftForearm',
+        color: '#ef4444'
+      });
+      explanations.push(`✂️ **Joint Sever Event**: Scheduled skeletal detachment at frame 35.`);
+    }
+
     // FLUID / WATER POOL STUNT
     else if (lower.includes('water') || lower.includes('fluid') || lower.includes('pool') || lower.includes('swim') || lower.includes('drown')) {
       plan.props.push('fluid');
@@ -1181,7 +1205,21 @@ Return PURE JSON only, no markdown ticks, no preamble.`;
         } else if (p === 'fluid') {
           const ox = ctx.character?.spawnOffset?.x ?? 0;
           const oz = ctx.character?.spawnOffset?.z ?? 0;
-          ctx.propsManager.spawnFluidVolume({ x: ox, y: 0.35, z: oz + 1.1 }, { x: 3.5, y: 0.7, z: 3.5 });
+          ctx.propsManager.spawnFluidVolume({ x: ox, y: 0.35, z: oz + 1.1 }, { x: 3.5, y: 0.7, z: 3.5 }, {
+            preset: 'water',
+            waving: true,
+            waveAmplitude: 0.22,
+            waveFrequency: 0.6,
+            cubeMotionOnStream: true
+          });
+        } else if (p === 'glass') {
+          const ox = ctx.character?.spawnOffset?.x ?? 0;
+          const oz = ctx.character?.spawnOffset?.z ?? 0;
+          ctx.propsManager.spawnDestructibleProp('glass', { x: ox, y: 1.1, z: oz + 1.4 });
+        } else if (p === 'wood') {
+          const ox = ctx.character?.spawnOffset?.x ?? 0;
+          const oz = ctx.character?.spawnOffset?.z ?? 0;
+          ctx.propsManager.spawnDestructibleProp('wood', { x: ox, y: 0.4, z: oz + 1.3 });
         }
       }
     }

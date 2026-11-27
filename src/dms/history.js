@@ -55,20 +55,44 @@ export class HistoryManager {
           height: p.height || 0.6,
           pos: p.mesh ? { x: p.mesh.position.x, y: p.mesh.position.y, z: p.mesh.position.z } : { ...(p.initPos || { x: 0, y: 0.35, z: 1.1 }) },
           rot: p.mesh ? { x: p.mesh.quaternion.x, y: p.mesh.quaternion.y, z: p.mesh.quaternion.z, w: p.mesh.quaternion.w } : { ...(p.initRot || { x: 0, y: 0, z: 0, w: 1 }) },
-          scale: p.mesh ? { x: p.mesh.scale.x, y: p.mesh.scale.y, z: p.mesh.scale.z } : { ...(p.scale || { x: 1, y: 1, z: 1 }) }
+          scale: p.mesh ? { x: p.mesh.scale.x, y: p.mesh.scale.y, z: p.mesh.scale.z } : { ...(p.scale || { x: 1, y: 1, z: 1 }) },
+          ...(p.type === 'fluid' ? {
+            preset: p.preset || 'water',
+            density: p.density ?? 1000.0,
+            drag: p.drag ?? 200.0,
+            turbulentDrag: p.turbulentDrag ?? 200.0,
+            angularDrag: p.angularDrag ?? 50.0,
+            stream: Boolean(p.stream),
+            streamVelocity: p.streamVelocity ? { ...p.streamVelocity } : { x: 0, y: 0, z: 0 },
+            waving: Boolean(p.waving),
+            wavingDir: p.wavingDir ? { ...p.wavingDir } : { x: 0, y: 1, z: 0 },
+            waveFrequency: p.waveFrequency ?? 0.5,
+            waveAmplitude: p.waveAmplitude ?? 0.2,
+            waveInitialOffset: p.waveInitialOffset ?? 0.5,
+            cubeMotionOnStream: Boolean(p.cubeMotionOnStream),
+            transparency: p.transparency ?? 0.35,
+            visible: p.visible !== false,
+            surfaceColor: p.surfaceColor
+          } : {})
         })),
 
-        // 3. Staging and Actors
+        // 3. Staging, Actors & Pose State (supports Ctrl+Z Undo for Pose Mode bone edits!)
         actor1: {
           spawnOffset: character?.spawnOffset ? { ...character.spawnOffset } : { x: 0, y: 0, z: 0 },
-          spawnYaw: character?.spawnYaw || 0
+          spawnYaw: character?.spawnYaw || 0,
+          poseState: (typeof character?.getPoseState === 'function')
+            ? JSON.parse(JSON.stringify(character.getPoseState()))
+            : null
         },
         actor2: (() => {
           const a2 = getActor2 ? getActor2() : null;
           return {
             isActive: Boolean(a2),
             spawnOffset: a2?.spawnOffset ? { ...a2.spawnOffset } : { x: 0.8, y: 0, z: -1.6 },
-            spawnYaw: a2?.spawnYaw || 0
+            spawnYaw: a2?.spawnYaw || 0,
+            poseState: (a2 && typeof a2.getPoseState === 'function')
+              ? JSON.parse(JSON.stringify(a2.getPoseState()))
+              : null
           };
         })(),
 
@@ -188,7 +212,26 @@ export class HistoryManager {
           for (const pData of snapshot.props) {
             let p;
             if (pData.type === 'fluid') {
-              p = propsManager.spawnFluidVolume(pData.pos, pData.size || { x: 3.5, y: 0.7, z: 3.5 });
+              p = propsManager.spawnFluidVolume(pData.pos, pData.size || { x: 3.5, y: 0.7, z: 3.5 }, {
+                name: pData.name,
+                preset: pData.preset,
+                density: pData.density,
+                drag: pData.drag,
+                turbulentDrag: pData.turbulentDrag,
+                angularDrag: pData.angularDrag,
+                stream: pData.stream,
+                streamVelocity: pData.streamVelocity,
+                waving: pData.waving,
+                wavingDir: pData.wavingDir,
+                waveFrequency: pData.waveFrequency,
+                waveAmplitude: pData.waveAmplitude,
+                waveInitialOffset: pData.waveInitialOffset,
+                cubeMotionOnStream: pData.cubeMotionOnStream,
+                transparency: pData.transparency,
+                visible: pData.visible,
+                color: pData.color,
+                surfaceColor: pData.surfaceColor
+              });
             } else {
               p = propsManager.spawnPrimitive(pData.shapeType || 'box', {
                 name: pData.name,
@@ -236,6 +279,15 @@ export class HistoryManager {
       if (timeline) {
         timeline.invalidateSimulation();
         timeline.seek(0);
+      }
+
+      // 6. Re-apply saved Pose Mode bone rotations AFTER timeline.seek(0) so Ctrl+Z reverts bone poses cleanly
+      if (character && snapshot.actor1?.poseState && typeof character.applyPoseState === 'function') {
+        character.applyPoseState(snapshot.actor1.poseState);
+      }
+      const a2Ref = this.context.getActor2 ? this.context.getActor2() : null;
+      if (a2Ref && snapshot.actor2?.poseState && typeof a2Ref.applyPoseState === 'function') {
+        a2Ref.applyPoseState(snapshot.actor2.poseState);
       }
 
       if (onStateRestored) {

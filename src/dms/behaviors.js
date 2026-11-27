@@ -48,6 +48,24 @@ export const BEHAVIOR_DEFINITIONS = {
     defaultDuration: 180,
     desc: 'Modulates ground contact friction and foot adhesion.'
   },
+  bodyStiffness: {
+    id: 'bodyStiffness',
+    name: 'Whole Body Stiffness (2.7)',
+    category: 'protective',
+    color: '#6366f1',
+    icon: '🗿',
+    defaultDuration: 120,
+    desc: 'Endorphin 2.7 Whole Body Stiffness: dynamically tenses or relaxes all joint muscles to brace for impact or freeze posture.'
+  },
+  balanceWithProps: {
+    id: 'balanceWithProps',
+    name: 'Balance With Props (2.6)',
+    category: 'balance',
+    color: '#0d9488',
+    icon: '🏋️',
+    defaultDuration: 180,
+    desc: 'Endorphin 2.6 Prop-Compensated Balance: shifts trunk counter-lean to balance heavy carried or nearby props.'
+  },
 
   // 🛡️ Protective & Fall Reflexes
   catchFall: {
@@ -577,6 +595,22 @@ export const ENDORPHIN_BEHAVIOR_CATEGORIES = [
         defaultDuration: 140
       },
       {
+        key: 'bodyStiffness',
+        name: 'Whole Body Stiffness (2.7)',
+        shortDesc: 'Tenses or relaxes all joint muscles to brace posture against impact',
+        icon: '🗿',
+        color: '#6366f1',
+        defaultDuration: 120
+      },
+      {
+        key: 'balanceWithProps',
+        name: 'Balance With Props (2.6)',
+        shortDesc: 'Prop-compensated COM balance with dynamic trunk counter-lean',
+        icon: '🏋️',
+        color: '#0d9488',
+        defaultDuration: 180
+      },
+      {
         key: 'hitReaction',
         name: 'Dynamic Hit Reaction',
         shortDesc: 'Biomechanical impact flinch, head snap back & staggering recoil',
@@ -965,6 +999,7 @@ export function getBehaviorDefaultMaskLabel(bKey) {
 export class DMSBehaviorEngine {
   constructor(character, propsManager = null) {
     this.character = character;
+    if (character) character.dmsEngine = this;
     this.propsManager = propsManager || character?.propsManager || null;
     this.activeBehaviors = {};
     this.behaviorParams = {};
@@ -1548,23 +1583,39 @@ export class DMSBehaviorEngine {
       return null;
     }
 
-    // 10. HEAD PROTECT / FALL BACK TWIST COVER FACE
+    // 10. HEAD PROTECT / HANDS COVERING FACE / FALL BACK TWIST COVER FACE
     if (bKey === 'headProtect' || bKey === 'fallBackTwistCover' || bKey === 'fallbackTwistCoverFace') {
       const isTwist = bKey === 'fallBackTwistCover' || bKey === 'fallbackTwistCoverFace';
       if (j.name.includes('Neck') || j.name.includes('Head')) {
-        return new THREE.Vector3(0.42 * int, 0, 0);
+        return new THREE.Vector3(0.38 * int, 0, 0);
       }
-      if (j.name.includes('Spine')) {
-        return new THREE.Vector3(0.35 * int, isTwist ? 0.75 * int : 0, 0);
+      if (j.name.includes('UpperSpine')) {
+        return new THREE.Vector3((isTwist ? 0.35 : 0.18) * int, isTwist ? 0.75 * int : 0, 0);
       }
+      if (isTwist && j.name.includes('Spine')) {
+        return new THREE.Vector3(0.35 * int, 0.75 * int, 0);
+      }
+      // Clavicle shrug brings shoulders slightly up & forward to shield face
+      if (j.name === 'UpperSpine_to_LeftShoulder') {
+        return new THREE.Vector3(0, -0.22 * int, 0.22 * int);
+      }
+      if (j.name === 'UpperSpine_to_RightShoulder') {
+        return new THREE.Vector3(0, 0.22 * int, -0.22 * int);
+      }
+      // LeftShoulder: +Z raises arm UP, -Y swings arm FORWARD across face
       if (j.name === 'LeftShoulder_to_LeftUpperArm') {
-        return new THREE.Vector3(-0.35 * int, -1.15 * int, -0.35 * int);
+        return new THREE.Vector3(-0.22 * int, -1.35 * int, 0.72 * int);
       }
+      // RightShoulder: -Z raises arm UP, +Y swings arm FORWARD across face
       if (j.name === 'RightShoulder_to_RightUpperArm') {
-        return new THREE.Vector3(-0.35 * int, 1.15 * int, 0.35 * int);
+        return new THREE.Vector3(-0.22 * int, 1.35 * int, -0.72 * int);
       }
+      // Deep elbow flexion brings forearms & hands tightly over facial visor
       if (j.name.includes('UpperArm_to_') && j.name.includes('Forearm')) {
-        return new THREE.Vector3(1.85 * int, 0, 0);
+        return new THREE.Vector3(2.25 * int, 0, 0);
+      }
+      if (j.name.includes('Forearm_to_') && j.name.includes('Hand')) {
+        return new THREE.Vector3(0.35 * int, 0, 0);
       }
       return null;
     }
@@ -2034,6 +2085,47 @@ export class DMSBehaviorEngine {
       return null;
     }
 
+    // 23B. ENDORPHIN 2.7 WHOLE BODY STIFFNESS & 2.6 BALANCE WITH PROPS
+    if (bKey === 'bodyStiffness') {
+      // Holds current or neutral braced posture with high stiffness (stiffness boost applied in timeline.js)
+      if (j.name.includes('Spine')) return new THREE.Vector3(0.04 * int, 0, 0);
+      if (j.name.includes('Thigh_to_') && j.name.includes('Calf')) return new THREE.Vector3(0.18 * int, 0, 0);
+      if (j.name.includes('UpperArm_to_') && j.name.includes('Forearm')) return new THREE.Vector3(0.45 * int, 0, 0);
+      return new THREE.Vector3(0, 0, 0);
+    }
+
+    if (bKey === 'balanceWithProps') {
+      // Counter-lean torso opposite to nearest dynamic prop's horizontal offset from pelvis
+      let leanPitch = 0;
+      let leanRoll = 0;
+      const pelvisB = this.character.bodies['Pelvis']?.rigidBody;
+      if (pelvisB && this.propsManager?.props?.length > 0) {
+        const pt = pelvisB.translation();
+        let bestDist = 1.6;
+        let propOff = null;
+        let propMass = 20;
+        for (const pr of this.propsManager.props) {
+          if (pr.type === 'fluid' || !pr.isDynamic || !pr.rigidBody) continue;
+          const t = pr.rigidBody.translation();
+          const d = Math.hypot(t.x - pt.x, t.y - pt.y, t.z - pt.z);
+          if (d < bestDist) {
+            bestDist = d;
+            propOff = { x: t.x - pt.x, z: t.z - pt.z };
+            propMass = pr.mass || 20;
+          }
+        }
+        if (propOff) {
+          const massRatio = Math.min(0.6, propMass / 75.0);
+          leanPitch = THREE.MathUtils.clamp(-propOff.z * massRatio * 1.4 * int, -0.45, 0.45);
+          leanRoll = THREE.MathUtils.clamp(-propOff.x * massRatio * 1.4 * int, -0.35, 0.35);
+        }
+      }
+      if (j.name.includes('Spine')) return new THREE.Vector3(leanPitch, 0, leanRoll);
+      if (j.name.includes('Pelvis_to_') && j.name.includes('Thigh')) return new THREE.Vector3(-0.14, 0, 0);
+      if (j.name.includes('Thigh_to_') && j.name.includes('Calf')) return new THREE.Vector3(0.28, 0, 0);
+      return null;
+    }
+
     // 23. FLUID SWIMMING LOCOMOTION
     if (bKey === 'fluid') {
       const swimStyle = params?.swimStyle || 'breaststroke';
@@ -2430,10 +2522,13 @@ export class DMSBehaviorEngine {
       return true;
     };
 
-    const wbLayers = stackedLayers.filter(l => !isLimbSpecificLayer(l));
-    const limbLayers = stackedLayers.filter(l => isLimbSpecificLayer(l));
+    // Track per-joint behavior claims so TimelineEngine can enforce exact track priority vs. Animation layers
+    this.lastJointOverrides = new Map();
 
-    // --- ENDORPHIN MULTI-LAYER LIMB-MASKED STACK-ORDERED BLENDING ---
+    // --- ENDORPHIN STRICT BOTTOM-TO-TOP PER-JOINT MASKED BLENDING ---
+    // Index 0 in layersToProcess is the TOPMOST timeline track (highest priority).
+    // stackedLayers is reversed so lower tracks evaluate first and higher tracks cleanly overwrite
+    // ONLY the joints inside their limb mask / selection set, leaving all other joints intact.
     for (const j of this.character.joints) {
       const defaultTarget = new THREE.Vector3(0, 0, 0);
       if (this.baseRotations && this.baseRotations[j.childName]) {
@@ -2450,9 +2545,11 @@ export class DMSBehaviorEngine {
       }
 
       const finalTarget = defaultTarget.clone();
+      let topClaimWeight = 0.0;
+      let topClaimLayerId = null;
+      let jointStrengthScale = 1.0;
 
-      // 1. Whole-Body Baseline Pass
-      for (const layer of wbLayers) {
+      for (const layer of stackedLayers) {
         const w = Math.min(1.0, getLayerEffectiveWeight(layer));
         if (w <= 0.0001) continue;
         if (!isJointAffectedByLayer(j.name, layer)) continue;
@@ -2460,19 +2557,23 @@ export class DMSBehaviorEngine {
         const t = this.computeSingleBehaviorTarget(layer.behavior, j, context, layer);
         if (t) {
           finalTarget.lerp(t, w);
+          // Propagate Endorphin per-behaviour Muscle Strength (τ_max scale)
+          const layerStr = layer.muscleStrength ?? 1.0;
+          jointStrengthScale = THREE.MathUtils.lerp(jointStrengthScale, layerStr, w);
+          // Since stackedLayers goes bottom -> top, the latest matching layer is the highest priority
+          topClaimWeight = Math.max(topClaimWeight * (1 - w) + w, w);
+          topClaimLayerId = layer.id || null;
         }
       }
 
-      // 2. Limb-Specific Override Pass
-      for (const layer of limbLayers) {
-        const w = Math.min(1.0, getLayerEffectiveWeight(layer));
-        if (w <= 0.0001) continue;
-        if (!isJointAffectedByLayer(j.name, layer)) continue;
+      j.motorStrengthScale = jointStrengthScale;
 
-        const t = this.computeSingleBehaviorTarget(layer.behavior, j, context, layer);
-        if (t) {
-          finalTarget.lerp(t, w);
-        }
+      if (topClaimWeight > 0.001) {
+        this.lastJointOverrides.set(j.name, {
+          weight: Math.min(1.0, topClaimWeight),
+          layerId: topClaimLayerId,
+          strengthScale: jointStrengthScale
+        });
       }
 
       // 3. Cervical Spine "Look At" Gaze Controller (if explicitly set via setLookAt)
@@ -2544,10 +2645,45 @@ export class DMSBehaviorEngine {
 
         if (bKey === 'catchFall' || bKey === 'fallBackTwistCatch' || bKey === 'fallbackTwistCatchFall') {
           if (isFallingOrTilted && !sensors.handsGrounded) {
-            const predX = pelvisPos.x + sensors.comVelocity.x * 0.22;
-            const predZ = pelvisPos.z + sensors.comVelocity.z * 0.25 + fallDirZ * 0.35;
-            this.character.applyVirtualMuscleDrive('LeftArmVirtualMuscle', { x: predX + 0.22, y: 0.05, z: predZ }, { weight: 0.45 * w * int, calibration: 'reaching', dt });
-            this.character.applyVirtualMuscleDrive('RightArmVirtualMuscle', { x: predX - 0.22, y: 0.05, z: predZ }, { weight: 0.45 * w * int, calibration: 'reaching', dt });
+            // Velocity-predicted Catch Fall: aim hands toward actual Rapier raycast impact surface (floor, wall, or crate)
+            let targetCenter;
+            let spreadRight;
+            if (sensors.nearestImpactPoint && sensors.nearestImpactDist < 2.2) {
+              targetCenter = sensors.nearestImpactPoint.clone();
+              const n = sensors.nearestImpactNormal || new THREE.Vector3(0, 1, 0);
+              const refUp = Math.abs(n.y) < 0.85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+              spreadRight = new THREE.Vector3().crossVectors(n, refUp).normalize();
+            } else {
+              const predX = pelvisPos.x + sensors.comVelocity.x * 0.24;
+              const predZ = pelvisPos.z + sensors.comVelocity.z * 0.26 + fallDirZ * 0.35;
+              const groundY = (sensors.groundSurfaceY ?? 0.0) + 0.05;
+              targetCenter = new THREE.Vector3(predX, groundY, predZ);
+              spreadRight = new THREE.Vector3(Math.cos(sensors.pelvisYaw ?? 0), 0, -Math.sin(sensors.pelvisYaw ?? 0));
+            }
+
+            const leftT = targetCenter.clone().addScaledVector(spreadRight, 0.22);
+            const rightT = targetCenter.clone().addScaledVector(spreadRight, -0.22);
+            this.character.applyVirtualMuscleDrive('LeftArmVirtualMuscle', leftT, {
+              strength: 0.75 * w * int,
+              stiffness: 220,
+              damping: 20,
+              vmExtension: 0.92,
+              dt
+            });
+            this.character.applyVirtualMuscleDrive('RightArmVirtualMuscle', rightT, {
+              strength: 0.75 * w * int,
+              stiffness: 220,
+              damping: 20,
+              vmExtension: 0.92,
+              dt
+            });
+          } else if (isFallingOrTilted && sensors.handsGrounded) {
+            // Impact Cushioning Phase: soften arm τ_max so elbows/shoulders absorb impact organically
+            for (const j of this.character.joints) {
+              if (j.name.includes('Shoulder_to_') || j.name.includes('UpperArm_to_')) {
+                j.motorStrengthScale = Math.min(j.motorStrengthScale ?? 1.0, 0.38);
+              }
+            }
           }
         } else if (bKey === 'reachHold' || bKey === 'handsReachLookAt') {
           const targetPos = this.resolveTargetPos(layer.targetObject, layer);
@@ -2582,6 +2718,41 @@ export class DMSBehaviorEngine {
                   }, true);
                 }
               }
+            }
+          }
+        } else if (bKey === 'headProtect' || bKey === 'fallBackTwistCover' || bKey === 'fallbackTwistCoverFace') {
+          // Head-Targeted VirtualMuscle Drive: pulls LeftHand & RightHand directly in front of the face
+          // in the Head's local frame so high-G impulses (like Jump & Dive) cannot fling the hands away.
+          const headB = this.character.bodies['Head'] || this.character.bodies['UpperSpine'];
+          if (headB?.rigidBody) {
+            const hPos = headB.rigidBody.translation();
+            const hRot = headB.rigidBody.rotation();
+            const hQuat = new THREE.Quaternion(hRot.x, hRot.y, hRot.z, hRot.w);
+            const leftFaceOff = new THREE.Vector3(0.065, -0.015, 0.16).applyQuaternion(hQuat);
+            const rightFaceOff = new THREE.Vector3(-0.065, -0.015, 0.16).applyQuaternion(hQuat);
+            const leftTarget = { x: hPos.x + leftFaceOff.x, y: hPos.y + leftFaceOff.y, z: hPos.z + leftFaceOff.z };
+            const rightTarget = { x: hPos.x + rightFaceOff.x, y: hPos.y + rightFaceOff.y, z: hPos.z + rightFaceOff.z };
+
+            const claimL = this.lastJointOverrides?.get('LeftShoulder_to_LeftUpperArm');
+            const claimR = this.lastJointOverrides?.get('RightShoulder_to_RightUpperArm');
+            const layerId = layer.id || null;
+            if (!claimL || claimL.layerId === layerId) {
+              this.character.applyVirtualMuscleDrive('LeftArmVirtualMuscle', leftTarget, {
+                strength: 1.35 * w * int,
+                stiffness: 320,
+                damping: 24,
+                vmExtension: 0.65,
+                dt
+              });
+            }
+            if (!claimR || claimR.layerId === layerId) {
+              this.character.applyVirtualMuscleDrive('RightArmVirtualMuscle', rightTarget, {
+                strength: 1.35 * w * int,
+                stiffness: 320,
+                damping: 24,
+                vmExtension: 0.65,
+                dt
+              });
             }
           }
         } else if (bKey === 'legsReach') {
