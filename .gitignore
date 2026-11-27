@@ -11,3 +11,5 @@ sync_to_gdrive.bat
 
 # Local AI mocap model repos, venvs & checkpoints (kept self-contained off GitHub)
 models/
+__pycache__/
+*.pyc
